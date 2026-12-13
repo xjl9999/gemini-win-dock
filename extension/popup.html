@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>GeminiDock-Win</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      width: 348px;
+      padding: 14px;
+      font: 12.5px/1.5 "Segoe UI", "Microsoft YaHei", sans-serif;
+      background: #0f172a;
+      color: #f1f5f9;
+    }
+    .hdr { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+    .brand { font-size: 14px; font-weight: 700; color: #f8fafc; }
+    .sub { font-size: 11px; color: #94a3b8; }
+    .pill {
+      font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+      background: #1e293b; color: #94a3b8; border: 1px solid #334155;
+    }
+    .pill.on { background: #052e16; color: #4ade80; border-color: #166534; }
+    .stats-card {
+      background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
+      border: 1px solid #334155;
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 12px;
+    }
+    .stats-title { font-size: 11px; color: #94a3b8; margin-bottom: 4px; }
+    .stats-num { font-size: 15px; font-weight: 700; color: #38bdf8; }
+    .mode-label { font-size: 11.5px; font-weight: 600; color: #cbd5e1; margin-bottom: 6px; }
+    .mode-box {
+      border: 1px solid #334155;
+      background: #1e293b;
+      border-radius: 10px;
+      padding: 9px 11px;
+      margin-bottom: 8px;
+      cursor: pointer;
+      transition: border-color 0.15s;
+    }
+    .mode-box.active { border-color: #22c55e; background: #11221c; }
+    .mode-head { display: flex; justify-content: space-between; align-items: center; font-weight: 600; font-size: 12.5px; }
+    .mode-desc { font-size: 11px; color: #94a3b8; margin-top: 3px; }
+    .tag { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: #334155; color: #e2e8f0; }
+    .mode-box.active .tag { background: #15803d; color: #fff; }
+    .upgrade-btn {
+      display: none;
+      margin-top: 7px;
+      width: 100%;
+      padding: 6px 10px;
+      border-radius: 6px;
+      border: 1px solid #0284c7;
+      background: #0369a1;
+      color: #fff;
+      font-weight: 600;
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+    .mode-box.active .upgrade-btn.show { display: block; }
+    .footer-tip {
+      margin-top: 10px;
+      padding-top: 8px;
+      border-top: 1px solid #1e293b;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: #94a3b8;
+    }
+    .footer-tip a { color: #38bdf8; text-decoration: none; }
+    .footer-tip a:hover { text-decoration: underline; }
+    .close-x {
+      background: none; border: none; color: #64748b; cursor: pointer; font-size: 13px; padding: 0 4px;
+    }
+  </style>
+</head>
+<body>
+  <div class="hdr">
+    <div>
+      <div class="brand">GeminiDock-Win</div>
+      <div class="sub">由【动手鸭】团队开源 · 纯后台零抢焦点</div>
+    </div>
+    <span class="pill" id="connPill">未连接</span>
+  </div>
+
+  <div class="stats-card">
+    <div class="stats-title">本周省额度战报</div>
+    <div class="stats-num" id="statsText">已省 0 轮主力额度 · 完工 0 单</div>
+  </div>
+
+  <div class="mode-label">选择后台执行发动机挡位：</div>
+
+  <div class="mode-box active" id="modeFree">
+    <div class="mode-head">
+      <span>【免费挡】本地轻量递纸条模式</span>
+      <span class="tag" id="tagFree">当前启用</span>
+    </div>
+    <div class="mode-desc">开源免费 · 免配公网隧道 · 自动打包指定小文件喂入网页并抓代码块代写跑测（默认零外网连接）</div>
+  </div>
+
+  <div class="mode-box" id="modeDsy">
+    <div class="mode-head">
+      <span>【满血挡】动手鸭整机手脚模式</span>
+      <span class="tag" id="tagDsy">10秒升配</span>
+    </div>
+    <div class="mode-desc">免搭公网隧道 · 百文件大工程自主搜改 · 看真实网页修 UI · 操控桌面软件 · 出门用手机远程审批接管</div>
+    <button type="button" class="upgrade-btn show" id="openPortalBtn">获取 connect.cmd 一行口令直连 →</button>
+  </div>
+
+  <div class="footer-tip" id="promoBar">
+    <a href="#" id="promoLink">想出门在外用手机直接指挥这台电脑干活？了解动手鸭完整版 →</a>
+    <button type="button" class="close-x" id="dismissBtn" title="隐藏提示">×</button>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

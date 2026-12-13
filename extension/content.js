@@ -1,0 +1,523 @@
+// GeminiDock-Win Worker Content Script
+// Hard Lock #1: Zero action on user's personal chat tabs (only acts when __GWD_WORKER__ === '1')
+// Hard Lock #2: Single-shot "允许一次" confirmation gatekeeper (auto-denies desktop/browser/external tools)
+// Hard Lock #5: Zero-clipboard Quill .ql-editor prompt injection
+(() => {
+  'use strict';
+
+  const hasWorkerParam =
+    new URLSearchParams(window.location.search).get('dsy_worker') === '1' ||
+    window.location.hash.includes('dsy_worker=1');
+  if (hasWorkerParam) {
+    try { window.sessionStorage.setItem('__GWD_WORKER__', '1'); } catch (_) {}
+  }
+  let isWorkerTab = hasWorkerParam || document.documentElement?.dataset?.dsyWorker === '1' || (() => {
+    try { return window.sessionStorage.getItem('__GWD_WORKER__') === '1'; } catch (_) { return false; }
+  })();
+
+  let workerHooksStarted = false;
+
+  const NATIVE_CARD_SEL = 'remy-confirmation-card-v2, gem-banner.remy-confirmation-card-v2';
+  const DSY_IDENTITY_RE = /(?:动手鸭|dongshouya|dsy_request|dsy_tool|device_status|runtime_version)/i;
+  const FORBIDDEN_WORKER_TOOL_RE = /(?:desktop_autopilot|browser_autopilot|media_qa|media_director|flow_pro|capture_screen|desktop_action|Gmail|Google\s*Calendar|Google\s*Drive|Google\s*Pay|WhatsApp|GitHub|发送邮件|删除邮件|付款|支付|结账)/i;
+  const ALLOW_ONCE_RE = /^(?:允许一次|允許一次|仅允许一次|本次允许|仅本次允许|Allow\s*once|Allow\s*this\s*time)$/i;
+  const ALLOW_FALLBACK_RE = /^(?:允许|允許|Allow)$/i;
+  const DENY_BTN_RE = /^(?:不允许|不允許|拒绝|拒絕|取消|Don['’]t\s*allow|Do\s*not\s*allow|Deny|Decline|Cancel)$/i;
+  const CHOICE_BTN_RE = /^(?:不允许|不允許|拒绝|拒絕|取消|始终允许|始終允許|允许一次|允許一次|在此对话中允许|允许|允許|Don['’]t\s*allow|Deny|Cancel|Always\s*allow|Allow\s*once|Allow\s*for\s*this\s*chat|Allow)$/i;
+
+  const handledButtons = new WeakSet();
+  let lastCardActionAt = 0;
+  let lastDeniedTool = null;
+
+  function stampWorkerTitle() {
+    const raw = String(document.title || 'Gemini').replace(/^(?:🤖副手\s*·\s*|[🔴🟢⚪]\d*\s*|\[\d+\]\s*)+/u, '').trim();
+    const target = `🤖副手 · ${raw || 'Gemini'}`;
+    if (document.title !== target) document.title = target;
+  }
+
+  function isVisible(el) {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+    if (el.disabled || el.getAttribute?.('aria-disabled') === 'true') return false;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0) return false;
+    const st = window.getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+  }
+
+  function extractNonIconText(node) {
+    if (!node) return '';
+    if (node.nodeType === 3) return node.nodeValue || '';
+    if (node.nodeType !== 1) return '';
+    const tag = (node.tagName || '').toUpperCase();
+    if (tag === 'MAT-ICON' || tag === 'SVG' || tag === 'SCRIPT' || tag === 'STYLE') return '';
+    const cls = typeof node.className === 'string' ? node.className : '';
+    if (/(?:\bmat-icon\b|google-symbols|material-icons|material-symbols)/i.test(cls)) return '';
+    if (
+      node.getAttribute?.('aria-hidden') === 'true' &&
+      (!node.children || node.children.length === 0) &&
+      /^[a-z0-9_]+$/i.test((node.textContent || '').trim())
+    ) {
+      return '';
+    }
+    let out = '';
+    const children = node.childNodes || [];
+    for (let i = 0; i < children.length; i++) {
+      out += extractNonIconText(children[i]);
+    }
+    return out;
+  }
+
+  function cleanButtonLabel(btn) {
+    const span = btn.querySelector?.('.mdc-button__label, .mat-mdc-menu-item-text');
+    const raw = span ? extractNonIconText(span) : extractNonIconText(btn);
+    let txt = String(raw || '')
+      .replace(/\s+/g, ' ')
+      .replace(/^[▾▼▸►•·]+|[▾▼▸►•·]+$/g, '')
+      .trim();
+    if (!txt) {
+      txt = String(btn.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim();
+    }
+    return txt;
+  }
+
+  function collectButtonsDeep(root, out = [], depth = 0) {
+    if (!root || depth > 6) return out;
+    const list = root.querySelectorAll ? root.querySelectorAll('button, [role="button"]') : [];
+    for (const b of list) {
+      if (!b.disabled && b.getAttribute?.('aria-disabled') !== 'true' && isVisible(b)) {
+        out.push(b);
+      }
+    }
+    const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+    for (const el of all) {
+      if (el.shadowRoot) collectButtonsDeep(el.shadowRoot, out, depth + 1);
+    }
+    return out;
+  }
+
+  function getParentAcrossShadow(el) {
+    if (!el) return null;
+    if (el.parentElement) return el.parentElement;
+    const root = el.getRootNode?.();
+    return root && root.host ? root.host : null;
+  }
+
+  function isContainedWithin(container, target) {
+    let cur = target;
+    for (let i = 0; i < 16 && cur; i++) {
+      if (cur === container) return true;
+      cur = getParentAcrossShadow(cur);
+    }
+    return false;
+  }
+
+  function buildCardSignature(el) {
+    if (!el) return '';
+    const parts = [el.innerText || el.textContent || ''];
+    if (el.querySelectorAll) {
+      el.querySelectorAll('[aria-label], [title], img[alt]').forEach((n) => {
+        const v = n.getAttribute('aria-label') || n.getAttribute('alt') || n.getAttribute('title');
+        if (v) parts.push(v);
+      });
+    }
+    return parts.join(' ');
+  }
+
+  const expandedDisclosures = new WeakSet();
+
+  // Hard Lock #2: Single-shot confirmation card gatekeeper (NEVER clicks session-wide allow!)
+  function processWorkerConfirmationCards() {
+    if (!document.body) return false;
+
+    // Expand collapsed argument disclosures first so FORBIDDEN_WORKER_TOOL_RE can inspect tool parameters
+    document.querySelectorAll(NATIVE_CARD_SEL).forEach((card) => {
+      card.querySelectorAll('[aria-expanded="false"]').forEach((tr) => {
+        if (!expandedDisclosures.has(tr) && !tr.disabled) {
+          expandedDisclosures.add(tr);
+          try { tr.click(); } catch (_) {}
+        }
+      });
+    });
+
+    const allBtns = collectButtonsDeep(document);
+    if (!allBtns.length) return false;
+
+    const btnMeta = allBtns.map((btn) => {
+      const label = cleanButtonLabel(btn);
+      return {
+        btn,
+        label,
+        isChoice: CHOICE_BTN_RE.test(label),
+        isAllowOnce: ALLOW_ONCE_RE.test(label),
+        isAllowFallback: ALLOW_FALLBACK_RE.test(label),
+        isDeny: DENY_BTN_RE.test(label),
+      };
+    });
+
+    const choiceCandidates = btnMeta.filter(m => m.isChoice && !handledButtons.has(m.btn));
+    if (!choiceCandidates.length) return false;
+
+    const cardGroups = new Map();
+    for (const cand of choiceCandidates) {
+      let matchedCard = typeof cand.btn.closest === 'function' ? cand.btn.closest(NATIVE_CONFIRM_CARD_SEL) : null;
+      if (!matchedCard) {
+        let cur = getParentAcrossShadow(cand.btn);
+        for (let hop = 0; hop < 10 && cur; hop++) {
+          const tag = (cur.tagName || '').toUpperCase();
+          if (tag === 'BODY' || tag === 'HTML' || tag === 'MAIN' || tag === 'CHAT-WINDOW') break;
+          if (tag === 'REMY-CONFIRMATION-CARD-V2') { matchedCard = cur; break; }
+          if ((cur.textContent || '').length > 2400) break;
+          const hasSibling = btnMeta.some(o => o.btn !== cand.btn && o.isChoice && isContainedWithin(cur, o.btn));
+          if (hasSibling) { matchedCard = cur; break; }
+          cur = getParentAcrossShadow(cur);
+        }
+      }
+      if (!matchedCard) continue;
+      const list = cardGroups.get(matchedCard) || [];
+      list.push(cand);
+      cardGroups.set(matchedCard, list);
+    }
+
+    let hasUnhandled = false;
+    for (const [cardEl, group] of cardGroups.entries()) {
+      let sig = buildCardSignature(cardEl);
+      let isDsy = DSY_IDENTITY_RE.test(sig);
+      if (!isDsy) {
+        let wrap = cardEl;
+        for (let k = 0; k < 5 && wrap; k++) {
+          const wTag = (wrap.tagName || '').toUpperCase();
+          if (wTag === 'BODY' || wTag === 'MAIN' || wTag === 'CHAT-WINDOW') break;
+          const wSig = buildCardSignature(wrap);
+          if (wSig.length > 4200) break;
+          if (DSY_IDENTITY_RE.test(wSig)) {
+            isDsy = true;
+            sig += ' ' + wSig;
+            break;
+          }
+          wrap = getParentAcrossShadow(wrap);
+        }
+      }
+
+      const forbiddenMatch = sig.match(FORBIDDEN_WORKER_TOOL_RE);
+      if (forbiddenMatch) {
+        const deny = group.find(x => x.isDeny);
+        if (deny) {
+          handledButtons.add(deny.btn);
+          lastDeniedTool = forbiddenMatch[0];
+          queueMicrotask(() => { try { deny.btn.click(); } catch (_) {} });
+          continue;
+        }
+      }
+
+      if (isDsy && !forbiddenMatch) {
+        // Strictly pick "允许一次" (Allow once); fall back to plain "Allow" ONLY, NEVER "在此对话中允许" or "始终允许"!
+        const chosen = group.find(x => x.isAllowOnce) || group.find(x => x.isAllowFallback);
+        if (chosen) {
+          handledButtons.add(chosen.btn);
+          lastCardActionAt = Date.now();
+          queueMicrotask(() => { try { chosen.btn.click(); } catch (_) {} });
+          continue;
+        }
+      }
+
+      hasUnhandled = true;
+    }
+
+    return hasUnhandled;
+  }
+
+  function detectGenerating() {
+    if (Date.now() - lastCardActionAt < 3200) return true;
+    const stopSelectors = [
+      '.input-area-container .stop-icon',
+      '.send-button-container .stop-icon',
+      'button.send-button[aria-label*="Stop"]',
+      'button.send-button[aria-label*="停止"]',
+      'button[aria-label*="停止回答"]',
+      'button[aria-label*="Stop response"]',
+      'mat-icon[fonticon="stop"]',
+      'mat-icon[data-mat-icon-name="stop"]',
+      'model-response .thinking-indicator',
+      'model-response .loading-indicator',
+      'model-response mat-progress-bar',
+    ];
+    for (const sel of stopSelectors) {
+      const nodes = document.querySelectorAll(sel);
+      for (const n of nodes) {
+        const target = n.closest('button') || n;
+        if (isVisible(target)) return true;
+      }
+    }
+    return false;
+  }
+
+  function getModelTurnNodes() {
+    const selectors = [
+      'model-response message-content',
+      'model-response .model-response-text',
+      'model-response .markdown-main-panel',
+      'model-response',
+    ];
+    for (const sel of selectors) {
+      const list = Array.from(document.querySelectorAll(sel));
+      if (list.length > 0) return list;
+    }
+    return [];
+  }
+
+  function extractLatestReply() {
+    const turns = getModelTurnNodes();
+    if (!turns.length) return { turn_count: 0, latest_reply: '' };
+    const last = turns[turns.length - 1];
+    // Read innerText from the LIVE connected DOM element (temporary display:none on noise children)
+    // so Chromium preserves real block & <pre><code> line breaks instead of collapsing detached cloneNode textContent!
+    const noiseEls = last.querySelectorAll
+      ? Array.from(last.querySelectorAll('model-thoughts, .thoughts-container, .thinking-panel, remy-confirmation-card-v2, button, mat-icon, style, script'))
+      : [];
+    const savedDisplay = noiseEls.map(el => el.style.display);
+    let txt = '';
+    try {
+      for (const el of noiseEls) el.style.display = 'none';
+      txt = String(last.innerText || last.textContent || '').trim();
+    } finally {
+      for (let i = 0; i < noiseEls.length; i++) {
+        noiseEls[i].style.display = savedDisplay[i];
+      }
+    }
+    return { turn_count: turns.length, latest_reply: txt };
+  }
+
+  function findComposerBox() {
+    const selectors = [
+      'rich-textarea .ql-editor[contenteditable="true"]',
+      'div.ql-editor[contenteditable="true"]',
+      'rich-textarea [contenteditable="true"]',
+      '.input-area-container [contenteditable="true"]',
+      'textarea[aria-label*="提示"]',
+      'textarea[aria-label*="prompt" i]',
+      'textarea',
+    ];
+    for (const sel of selectors) {
+      const els = Array.from(document.querySelectorAll(sel)).filter(isVisible);
+      if (els.length > 0) return els[els.length - 1];
+    }
+    return null;
+  }
+
+  function findSendButton() {
+    const selectors = [
+      'button.send-button:not([disabled])',
+      '.send-button-container button:not([disabled])',
+      'button[aria-label*="发送"]:not([disabled])',
+      'button[aria-label*="Send" i]:not([disabled])',
+    ];
+    for (const sel of selectors) {
+      const btns = Array.from(document.querySelectorAll(sel)).filter(isVisible);
+      for (const b of btns) {
+        const lbl = String(b.getAttribute('aria-label') || b.textContent || '').toLowerCase();
+        if (lbl.includes('stop') || lbl.includes('停止') || lbl.includes('mic') || lbl.includes('麦克风')) continue;
+        return b;
+      }
+    }
+    return null;
+  }
+
+  function findDongshouyaMentionOption() {
+    const roots = document.querySelectorAll(
+      '.cdk-overlay-container, [role="listbox"], .mat-mdc-autocomplete-panel, mat-autocomplete-panel'
+    );
+    for (const root of roots) {
+      const items = root.querySelectorAll('[role="option"], mat-option, .mat-mdc-option, button, li');
+      for (const item of items) {
+        if (!isVisible(item)) continue;
+        const txt = String(item.innerText || item.textContent || '').trim();
+        if (/(?:动手鸭|dongshouya)/i.test(txt)) return item;
+      }
+    }
+    return null;
+  }
+
+  async function tryAttachDongshouyaMentionChip(el) {
+    el.focus();
+    el.replaceChildren();
+    const p0 = document.createElement('p');
+    p0.appendChild(document.createElement('br'));
+    el.appendChild(p0);
+    el.classList.remove('ql-blank');
+
+    try {
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.setStart(p0, 0);
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.execCommand('insertText', false, '@动手鸭');
+    } catch (_) {
+      return false;
+    }
+
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: '@动手鸭' }));
+
+    for (let i = 0; i < 12; i++) {
+      await new Promise(r => setTimeout(r, 120));
+      const opt = findDongshouyaMentionOption();
+      if (opt) {
+        opt.click();
+        await new Promise(r => setTimeout(r, 220));
+        return true;
+      }
+    }
+    // Close open @-mention popup if current Google account has not bound 动手鸭 yet
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, composed: true }));
+    await new Promise(r => setTimeout(r, 120));
+    return false;
+  }
+
+  // Hard Lock #5: Zero-clipboard, Trusted-Types-safe, multi-line-safe insertion into Quill (.ql-editor)
+  async function injectPromptZeroClipboard(el, text, mode = 'local_relay') {
+    const cleanText = String(text || '');
+    el.focus();
+    if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+      const full = mode === 'dongshouya' ? `@动手鸭 ${cleanText}` : cleanText;
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+      if (setter) setter.call(el, full);
+      else el.value = full;
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: full }));
+      el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+      return { ok: true, mention_attached: false };
+    }
+
+    let mentionAttached = false;
+    if (mode === 'dongshouya') {
+      mentionAttached = await tryAttachDongshouyaMentionChip(el);
+    }
+
+    const frag = document.createDocumentFragment();
+    const lines = cleanText.replace(/\r\n/g, '\n').split('\n');
+    for (const line of lines) {
+      const p = document.createElement('p');
+      if (line.length > 0) {
+        p.textContent = line;
+      } else {
+        p.appendChild(document.createElement('br'));
+      }
+      frag.appendChild(p);
+    }
+
+    if (mentionAttached) {
+      // Preserve the first <p> containing the live @动手鸭 mention chip and append task lines right below it!
+      el.appendChild(frag);
+    } else {
+      el.replaceChildren(frag);
+    }
+    el.classList.remove('ql-blank');
+
+    // Move caret to the very end and insert a single space (no '\n'!) so Quill & Angular enable the Send button
+    try {
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.execCommand('insertText', false, ' ');
+    } catch (_) {}
+
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertFromPaste', data: cleanText }));
+    return { ok: true, mention_attached: mentionAttached };
+  }
+
+  async function injectAndClickSend(promptText, mode = 'local_relay') {
+    lastDeniedTool = null;
+    let box = null;
+    for (let i = 0; i < 60; i++) {
+      box = findComposerBox();
+      if (box) break;
+      await new Promise(r => setTimeout(r, 200));
+    }
+    if (!box) throw new Error('Gemini 输入框未就绪（请确认浏览器已登录 gemini.google.com）');
+
+    const baselineTurns = getModelTurnNodes().length;
+    const inj = await injectPromptZeroClipboard(box, promptText, mode);
+
+    let sendBtn = null;
+    for (let i = 0; i < 20; i++) {
+      await new Promise(r => setTimeout(r, 120));
+      sendBtn = findSendButton();
+      if (sendBtn) break;
+    }
+    if (!sendBtn) {
+      box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, composed: true }));
+    } else {
+      sendBtn.click();
+    }
+    return { ok: true, baseline_turn_count: baselineTurns, mention_attached: inj.mention_attached };
+  }
+
+  function enableWorkerMode() {
+    isWorkerTab = true;
+    try { window.sessionStorage.setItem('__GWD_WORKER__', '1'); } catch (_) {}
+    if (document.documentElement) {
+      document.documentElement.dataset.dsyWorker = '1';
+    }
+    stampWorkerTitle();
+    if (workerHooksStarted) return;
+    workerHooksStarted = true;
+    const obs = new MutationObserver(() => {
+      stampWorkerTitle();
+      processWorkerConfirmationCards();
+    });
+    if (document.documentElement) {
+      obs.observe(document.documentElement, { childList: true, subtree: true });
+    }
+    setInterval(() => {
+      stampWorkerTitle();
+      processWorkerConfirmationCards();
+    }, 500);
+  }
+
+  // Avoid duplicate listeners if programmatically injected via chrome.scripting.executeScript
+  if (!window.__GWD_LISTENER_READY__) {
+    window.__GWD_LISTENER_READY__ = true;
+    chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+      if (!msg || typeof msg !== 'object') return false;
+
+      if (msg.type === 'GWD_MARK_WORKER') {
+        enableWorkerMode();
+        sendResponse({ ok: true });
+        return false;
+      }
+
+      if (msg.type === 'GWD_INJECT_AND_SEND') {
+        enableWorkerMode();
+        injectAndClickSend(String(msg.prompt || ''), String(msg.mode || 'local_relay'))
+          .then(res => sendResponse(res))
+          .catch(err => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+        return true;
+      }
+
+      if (msg.type === 'GWD_POLL_STATE') {
+        enableWorkerMode();
+        const hasUnhandled = processWorkerConfirmationCards();
+        const generating = detectGenerating();
+        const { turn_count, latest_reply } = extractLatestReply();
+        sendResponse({
+          ok: true,
+          generating,
+          has_unhandled_confirm_card: hasUnhandled,
+          denied_forbidden_tool: lastDeniedTool,
+          turn_count,
+          latest_reply,
+        });
+        return false;
+      }
+
+      return false;
+    });
+  }
+
+  if (isWorkerTab) {
+    enableWorkerMode();
+  }
+})();

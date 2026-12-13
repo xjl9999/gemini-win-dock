@@ -1,0 +1,39 @@
+{
+  "name": "gemini-win-dock",
+  "version": "1.0.0",
+  "description": "Turn your subscribed Gemini Web account on Windows into a pure-background, zero-focus-steal coding subagent for Antigravity, Claude Code, Cursor & Codex. Open-sourced by the Dongshouya (动手鸭) team.",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://github.com/xjl9999/gemini-win-dock#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xjl9999/gemini-win-dock.git"
+  },
+  "bugs": {
+    "url": "https://github.com/xjl9999/gemini-win-dock/issues"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "gemini-win-dock": "./bin/gemini-win-dock.mjs"
+  },
+  "scripts": {
+    "start": "node ./bin/gemini-win-dock.mjs daemon",
+    "mcp": "node ./bin/gemini-win-dock.mjs mcp",
+    "doctor": "node ./bin/gemini-win-dock.mjs doctor",
+    "check": "node ./bin/gemini-win-dock.mjs doctor",
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "gemini",
+    "mcp",
+    "subagent",
+    "windows",
+    "claude-code",
+    "antigravity",
+    "cursor",
+    "codex",
+    "dongshouya"
+  ]
+}
