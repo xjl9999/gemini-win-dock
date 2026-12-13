@@ -10,6 +10,8 @@
   const pausedCard = document.getElementById('pausedCard');
   const pausedReason = document.getElementById('pausedReason');
   const resumeBtn = document.getElementById('resumeBtn');
+  const webModeSel = document.getElementById('webModeSel');
+  const modelSel = document.getElementById('modelSel');
   const modeFree = document.getElementById('modeFree');
   const modeDsy = document.getElementById('modeDsy');
   const tagFree = document.getElementById('tagFree');
@@ -32,6 +34,9 @@
     const lifeTurns = st.lifetime_turns_saved ?? st.weekly_turns_saved ?? 0;
     lifetimeText.textContent = `累计完工 ${lifeTasks} 单 · 累计省 ${lifeTurns} 轮（${st.week_key || '本周'}）`;
 
+    if (hub.default_web_mode) webModeSel.value = hub.default_web_mode;
+    if (hub.default_model) modelSel.value = hub.default_model;
+
     const isPaused = Boolean(st.pool_paused);
     pausedCard.classList.toggle('show', isPaused);
     if (isPaused) {
@@ -48,6 +53,18 @@
       promoBar.style.display = 'none';
     }
   }
+
+  webModeSel.addEventListener('change', () => {
+    chrome.runtime.sendMessage({ type: 'POPUP_SET_MODE', payload: { defaultWebMode: webModeSel.value } }, () => {
+      chrome.runtime.sendMessage({ type: 'POPUP_GET_STATE' }, render);
+    });
+  });
+
+  modelSel.addEventListener('change', () => {
+    chrome.runtime.sendMessage({ type: 'POPUP_SET_MODE', payload: { defaultModel: modelSel.value } }, () => {
+      chrome.runtime.sendMessage({ type: 'POPUP_GET_STATE' }, render);
+    });
+  });
 
   modeFree.addEventListener('click', () => {
     chrome.runtime.sendMessage({ type: 'POPUP_SET_MODE', payload: { mode: 'local_relay' } }, () => {

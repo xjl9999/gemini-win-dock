@@ -13,8 +13,17 @@ let lastError = null;
 let workerWindowId = null;
 let rehydratePromise = null;
 
-// tabId -> { tabId, busy: boolean, taskId: string|null, uses: number, lastMode?: string }
+// tabId -> { tabId, busy: boolean, taskId: string|null, uses: number, lastMode?: string, lastWebMode?: string, lastModel?: string }
 const workerPool = new Map();
+
+async function injectKeepAwakeForWorkerTab(tabId) {
+  if (!workerPool.has(tabId)) return;
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    world: 'MAIN',
+    files: ['keep-awake.js'],
+  }).catch(() => {});
+}
 
 async function savePoolState() {
   if (!chrome.storage?.session) return;
@@ -51,14 +60,17 @@ async function rehydratePoolOnce() {
                   taskId: null,
                   uses: Number(sl.uses || 0),
                   lastMode: sl.lastMode || undefined,
+                  lastWebMode: sl.lastWebMode || undefined,
+                  lastModel: sl.lastModel || undefined,
                 });
+                await injectKeepAwakeForWorkerTab(tab.id);
               }
             }
           }
         }
       }
 
-      // Also adopt any orphaned 🤖副手 / ?dsy_worker=1 tabs across MV3 extension reloads so tabs NEVER leak > 2!
+      // Adopt any orphaned 🤖副手 / ?dsy_worker=1 tabs across MV3 extension reloads so tabs NEVER leak > 2!
       const openGemTabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' }).catch(() => []);
       for (const tab of openGemTabs) {
         if (!tab?.id || workerPool.has(tab.id)) continue;
@@ -70,8 +82,8 @@ async function rehydratePoolOnce() {
           if (workerWindowId === null && typeof tab.windowId === 'number') {
             workerWindowId = tab.windowId;
           }
-          // Force a clean reload to WORKER_URL on first use after extension reload so MAIN-world keep-awake.js attaches fresh
           workerPool.set(tab.id, { tabId: tab.id, busy: false, taskId: null, uses: MAX_TAB_REUSE });
+          await injectKeepAwakeForWorkerTab(tab.id);
         } else {
           await chrome.tabs.remove(tab.id).catch(() => {});
         }
@@ -109,6 +121,7 @@ function waitForTabComplete(tabId, timeoutMs = 20_000) {
       done = true;
       chrome.tabs.onUpdated.removeListener(listener);
       clearTimeout(timer);
+      void injectKeepAwakeForWorkerTab(tabId);
       setTimeout(resolve, 650);
     };
     const listener = (tid, info) => {
@@ -161,15 +174,15 @@ async function createDedicatedWorkerTab() {
   }
 
   if (!tab?.id) throw new Error('Failed to create background worker tab');
-  await chrome.tabs.update(tab.id, { autoDiscardable: false, muted: true }).catch(() => {});
-  await waitForTabComplete(tab.id);
   const slot = { tabId: tab.id, busy: false, taskId: null, uses: 0 };
   workerPool.set(tab.id, slot);
+  await chrome.tabs.update(tab.id, { autoDiscardable: false, muted: true }).catch(() => {});
+  await waitForTabComplete(tab.id);
   await savePoolState();
   return slot;
 }
 
-async function acquireWorkerSlot(requestedTabId = null, requestedMode = 'local_relay') {
+async function acquireWorkerSlot(requestedTabId = null, requestedMode = 'local_relay', requestedWebMode = 'task') {
   await pruneClosedWorkerTabs();
 
   if (requestedTabId && workerPool.has(requestedTabId)) {
@@ -178,7 +191,15 @@ async function acquireWorkerSlot(requestedTabId = null, requestedMode = 'local_r
 
   for (const slot of workerPool.values()) {
     if (!slot.busy) {
-      if (slot.uses >= MAX_TAB_REUSE || (slot.lastMode && slot.lastMode !== requestedMode)) {
+      // Rotate to a fresh blank Gemini page when:
+      // 1) tab reached MAX_TAB_REUSE, 2) engine mode changed, 3) web_mode (task <-> chat) changed,
+      // or 4) starting a brand-new Task-mode job after an earlier conversation (segmented mode switch only exists on blank new chat!)
+      const needFreshPage =
+        slot.uses >= MAX_TAB_REUSE ||
+        (slot.lastMode && slot.lastMode !== requestedMode) ||
+        (slot.lastWebMode && slot.lastWebMode !== requestedWebMode) ||
+        (slot.uses > 0 && requestedWebMode === 'task');
+      if (needFreshPage) {
         await chrome.tabs.update(slot.tabId, { url: freshWorkerUrl(), autoDiscardable: false }).catch(() => {});
         await waitForTabComplete(slot.tabId);
         slot.uses = 0;
@@ -212,6 +233,7 @@ async function sendTabMessageWithRetry(tabId, payload, attempts = 5) {
         }
         if (!injectedOnce && url.startsWith('https://gemini.google.com/')) {
           injectedOnce = true;
+          await injectKeepAwakeForWorkerTab(tabId);
           await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] }).catch(() => {});
         }
       }
@@ -224,28 +246,35 @@ async function sendTabMessageWithRetry(tabId, payload, attempts = 5) {
 async function handleHubCommand(action, params = {}) {
   if (action === 'allocate_and_send') {
     const mode = params.mode || 'local_relay';
-    const slot = await acquireWorkerSlot(params.tab_id || null, mode);
+    const webMode = params.web_mode || 'task';
+    const model = params.model || 'carbon';
+    const thinking = params.thinking || '';
+    const slot = await acquireWorkerSlot(params.tab_id || null, mode, webMode);
     slot.busy = true;
     slot.taskId = params.task_id || null;
     slot.lastMode = mode;
+    slot.lastWebMode = webMode;
+    slot.lastModel = model;
     slot.uses += 1;
     await savePoolState();
+    await injectKeepAwakeForWorkerTab(slot.tabId);
     try {
-      let res = await sendTabMessageWithRetry(slot.tabId, {
+      const msgPayload = {
         type: 'GWD_INJECT_AND_SEND',
         mode,
+        web_mode: webMode,
+        model,
+        thinking,
+        skip_mode_switch: Boolean(params.tab_id), // follow-up in existing thread keeps current thread mode
         prompt: params.prompt || '',
-      }, 6);
+      };
+      let res = await sendTabMessageWithRetry(slot.tabId, msgPayload, 6);
       if (!res?.ok && !params.tab_id) {
         // Self-heal stale/frozen background tab once by forcing a fresh nonce navigation
         await chrome.tabs.update(slot.tabId, { url: freshWorkerUrl(), autoDiscardable: false }).catch(() => {});
         await waitForTabComplete(slot.tabId);
         slot.uses = 1;
-        res = await sendTabMessageWithRetry(slot.tabId, {
-          type: 'GWD_INJECT_AND_SEND',
-          mode,
-          prompt: params.prompt || '',
-        }, 6);
+        res = await sendTabMessageWithRetry(slot.tabId, msgPayload, 6);
       }
       if (!res?.ok) {
         slot.busy = false;
@@ -257,6 +286,9 @@ async function handleHubCommand(action, params = {}) {
         tab_id: slot.tabId,
         baseline_turn_count: res.baseline_turn_count || 0,
         mention_attached: Boolean(res.mention_attached),
+        actual_web_mode: res.actual_web_mode || webMode,
+        actual_model: res.actual_model || null,
+        actual_thinking: res.actual_thinking || null,
       };
     } catch (err) {
       slot.busy = false;
@@ -271,6 +303,7 @@ async function handleHubCommand(action, params = {}) {
     const res = await sendTabMessageWithRetry(tabId, {
       type: 'GWD_INJECT_AND_SEND',
       mode: params.mode || slot?.lastMode || 'local_relay',
+      skip_mode_switch: true,
       prompt: params.prompt || '',
     }, 4);
     if (!res?.ok) throw new Error(res?.error || '追问发送失败');
@@ -293,6 +326,13 @@ async function handleHubCommand(action, params = {}) {
       await savePoolState();
     }
     return { ok: true };
+  }
+
+  if (action === 'reload_extension') {
+    setTimeout(() => {
+      try { chrome.runtime.reload(); } catch {}
+    }, 80);
+    return { ok: true, reloading: true };
   }
 
   throw new Error(`Unknown dock command: ${action}`);
@@ -407,14 +447,28 @@ chrome.alarms.onAlarm.addListener((a) => {
   if (a.name === 'gwd-keepalive') void ensureWsConnected();
 });
 
+chrome.tabs.onUpdated.addListener((tabId, info) => {
+  if (info.status === 'complete' && workerPool.has(tabId)) {
+    void injectKeepAwakeForWorkerTab(tabId);
+  }
+});
+
 chrome.tabs.onRemoved.addListener((tabId) => {
   if (workerPool.delete(tabId)) {
     void savePoolState();
   }
 });
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
+    if (msg?.type === 'GWD_CHECK_IS_WORKER') {
+      await rehydratePoolOnce();
+      const tid = sender?.tab?.id;
+      const isWorker = Boolean(typeof tid === 'number' && workerPool.has(tid));
+      if (isWorker) void injectKeepAwakeForWorkerTab(tid);
+      sendResponse({ ok: true, is_worker: isWorker });
+      return;
+    }
     if (msg?.type === 'POPUP_GET_STATE') {
       await ensureWsConnected();
       await pruneClosedWorkerTabs();
@@ -434,10 +488,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return;
       }
       const id = 'evt_' + Date.now();
-      sock.send(JSON.stringify({ type: 'ext_event', id, event: 'set_mode', payload: msg.payload || {} }));
-      if (lastHubStatus && msg.payload?.mode) lastHubStatus.mode = msg.payload.mode;
-      if (lastHubStatus && typeof msg.payload?.dismissedPromo === 'boolean') {
-        lastHubStatus.dismissed_promo = msg.payload.dismissedPromo;
+      const payload = msg.payload || {};
+      sock.send(JSON.stringify({ type: 'ext_event', id, event: 'set_mode', payload }));
+      if (lastHubStatus) {
+        if (payload.mode) lastHubStatus.mode = payload.mode;
+        if (payload.defaultWebMode) lastHubStatus.default_web_mode = payload.defaultWebMode;
+        if (payload.defaultModel) lastHubStatus.default_model = payload.defaultModel;
+        if (typeof payload.dismissedPromo === 'boolean') {
+          lastHubStatus.dismissed_promo = payload.dismissedPromo;
+        }
       }
       sendResponse({ ok: true, hub: lastHubStatus });
       return;

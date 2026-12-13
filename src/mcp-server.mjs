@@ -42,6 +42,20 @@ export const DOCK_MCP_TOOLS = [
           enum: ['local_relay', 'dongshouya'],
           description: 'Optional engine override: "local_relay" (Free open-source mode) or "dongshouya" (Full hands-on mode).',
         },
+        web_mode: {
+          type: 'string',
+          enum: ['task', 'chat'],
+          description: 'Optional Gemini Web mode: "task" (Task/Agent mode, DEFAULT) or "chat" (Chat mode, supports manual thinking intensity).',
+        },
+        model: {
+          type: 'string',
+          description: 'Optional Gemini model or tier: "carbon" (DEFAULT, strongest coding & complex work; gracefully falls back to highest available tier on non-Ultra accounts), "neon" (deeper analysis), "hydrogen" (fast & quota-saving), or "auto" (Chat auto). Also accepts aliases "deep"->"carbon", "balanced"->"neon", "fast"->"hydrogen".',
+        },
+        thinking: {
+          type: 'string',
+          enum: ['low', 'medium', 'high'],
+          description: 'Optional reasoning intensity when web_mode="chat" ("low", "medium", "high"). Task mode manages reasoning depth automatically.',
+        },
         read_only: {
           type: 'boolean',
           description: 'Optional zero-worktree instant code-audit / bug-hunt / review mode (skips git worktree creation, zero disk writes, returns Markdown report in result_markdown).',
@@ -203,7 +217,7 @@ export function startStdioMcpServer({
       return {
         protocolVersion: PROTOCOL_VERSION,
         capabilities: { tools: {} },
-        serverInfo: { name: 'gemini-win-dock', version: '1.1.0' },
+        serverInfo: { name: 'gemini-win-dock', version: '1.2.0' },
         instructions:
           'GeminiDock-Win (open-sourced by Dongshouya 动手鸭): offload self-contained unit testing, multi-file audits, and isolated worktree refactors to background Gemini Web without stealing keyboard/mouse focus.',
       };

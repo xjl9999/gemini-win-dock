@@ -166,12 +166,15 @@ test('3. Merge-Conflict Safe Abort, Unborn 0-Commit Git Fallback & Stale Sandbox
   }
 });
 
-test('4. Zero-Private-Data, Extension Icons & Zero-Telemetry Manifest Static Audit', async () => {
+test('4. Zero-Private-Data, Extension Icons, Least-Privilege Security (#07/#54) & Zero-Telemetry Audit', async () => {
   const manifest = JSON.parse(await readFile(join(REPO_ROOT, 'extension', 'manifest.json'), 'utf8'));
   assert.deepEqual(
     manifest.host_permissions,
     ['https://gemini.google.com/*', 'http://127.0.0.1/*'],
   );
+  assert.equal(manifest.web_accessible_resources, undefined, 'dock-token.local must NOT be exposed to web pages (#07)');
+  const hasStaticMainWorld = (manifest.content_scripts || []).some(cs => cs.world === 'MAIN');
+  assert.equal(hasStaticMainWorld, false, 'MAIN-world keep-awake must only be injected dynamically into verified workerPool tabs (#54)');
 
   for (const sz of ['16', '48', '128']) {
     const iconRel = manifest.icons?.[sz];

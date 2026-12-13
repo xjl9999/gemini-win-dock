@@ -1,6 +1,6 @@
 # GeminiDock-Win
 
-[![Release v1.1.0](https://img.shields.io/badge/release-v1.1.0-10b981)](https://github.com/xjl9999/gemini-win-dock/releases)
+[![Release v1.2.0](https://img.shields.io/badge/release-v1.2.0-10b981)](https://github.com/xjl9999/gemini-win-dock/releases)
 [![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20.0.0-22c55e)](https://nodejs.org/)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-0%20(pure%20Node)-38bdf8)](./package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f59e0b)](./LICENSE)
@@ -26,6 +26,7 @@ flowchart LR
 
 - **真后台、零抢鼠标键盘、零碰剪贴板**：在日常已登录好谷歌会员的 Chrome 后台维护 `<= 2` 个最小化静音打工标签页（跨 MV3 休眠持久防泄漏），走网页内部富文本事件塞字点发送，你在前台全屏写代码、复制粘贴、看视频完全无感。
 - **独立 `Git Worktree` 草稿间 + 仓外上两层依赖桥接 + 冲突自动回滚**：每次派活自动在旁边拉出独立草稿分支，Node `.mjs`/TS 向上自动命中母仓依赖包，草稿目录内 `0` 软链；跑通测试后一键 `gemini_promote` 无损合并回主仓（若主分支有重叠改动冲突，自动执行 `git merge --abort` 保证主分支 100% 干净），改砸了 `gemini_discard` 秒删。
+- **默认直挂「任务模式 (Task) + 4 Carbon」并支持按单动态选模与调强度**：默认启用 Gemini 网页端最强的 **任务模式（Task）+ `4 Carbon`** 啃复杂代码活（若当前账号未订阅 Ultra，自动平滑降级为账号内最高可用模型如 `4 Neon` 或 `4 Hydrogen`，零报错）；同时支持反重力 / Claude Code 按单传入 `web_mode: "chat"`、`model: "hydrogen" | "neon" | "carbon"` 与 `thinking: "low" | "medium" | "high"` 灵活省流提速。
 - **零草稿秒审模式（`read_only: true`）**：如果只是让后台副手帮忙做**代码走查、Bug 根因排查、安全审计或架构方案评估**，传入 `read_only: true` 即可跳过 `Git Worktree` 创建（`0` 磁盘写入、`0` 清理负担），直接返回结构化 Markdown 诊断报告。
 - **防偷懒自动续催 + 真文件机检门禁 + 重启断电保护**：针对网页 AI 爱说一半停嘴的毛病，内置零尖括号 `===DOCK_DONE===` 完工暗号与测试退码机检，半路停嘴自动催办（上限 2 次）、单测报错自动把报错塞回重修（上限 2 轮），连续异常自动熔断护号。
 

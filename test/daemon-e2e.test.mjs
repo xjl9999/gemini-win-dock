@@ -255,12 +255,20 @@ test('6. Read-Only Zero-Worktree Instant Audit Mode + Daemon Restart Recovery & 
     });
     const { port, token } = daemon.hub;
 
+    let lastAllocateParams = null;
     extWs = await connectMockExtensionWs({
       port,
       token,
-      onCommand: async (action) => {
+      onCommand: async (action, params) => {
         if (action === 'allocate_and_send') {
-          return { tab_id: 888, baseline_turn_count: 0 };
+          lastAllocateParams = params;
+          return {
+            tab_id: 888,
+            baseline_turn_count: 0,
+            actual_web_mode: params.web_mode,
+            actual_model: params.model === 'carbon' ? 'Gemini Carbon' : `Gemini ${params.model}`,
+            actual_thinking: params.web_mode === 'task' ? 'task_auto' : (params.thinking || 'default'),
+          };
         }
         if (action === 'poll_worker') {
           return {
@@ -300,6 +308,10 @@ test('6. Read-Only Zero-Worktree Instant Audit Mode + Daemon Restart Recovery & 
     assert.equal(disp.data.ok, true);
     assert.equal(disp.data.read_only, true);
     assert.equal(disp.data.status, 'completed');
+    assert.equal(lastAllocateParams?.web_mode, 'task', 'Default web_mode must be task');
+    assert.equal(lastAllocateParams?.model, 'carbon', 'Default model must be carbon');
+    assert.equal(disp.data.web_mode, 'task');
+    assert.equal(disp.data.actual_model, 'Gemini Carbon');
     assert.match(disp.data.result_markdown, /Number\.isFinite/);
     assert.equal(disp.data.result_markdown.includes('===DOCK_DONE==='), false, 'Trailing sentinel must be stripped');
 

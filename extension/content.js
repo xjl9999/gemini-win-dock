@@ -1,19 +1,9 @@
-// GeminiDock-Win Worker Content Script
-// Hard Lock #1: Zero action on user's personal chat tabs (only acts when __GWD_WORKER__ === '1')
+// GeminiDock-Win Worker Content Script (v1.2.0)
+// Hard Lock #1 & #54: Zero action on user's personal chat tabs — activates ONLY when background.js verifies tabId in workerPool!
 // Hard Lock #2: Single-shot "允许一次" confirmation gatekeeper (auto-denies desktop/browser/external tools)
-// Hard Lock #5: Zero-clipboard Quill .ql-editor prompt injection
+// Hard Lock #5: Zero-clipboard Quill .ql-editor prompt injection + Task/Chat mode & Carbon/Neon/Hydrogen/Thinking selector
 (() => {
   'use strict';
-
-  const hasWorkerParam =
-    new URLSearchParams(window.location.search).get('dsy_worker') === '1' ||
-    window.location.hash.includes('dsy_worker=1');
-  if (hasWorkerParam) {
-    try { window.sessionStorage.setItem('__GWD_WORKER__', '1'); } catch {}
-  }
-  let isWorkerTab = hasWorkerParam || document.documentElement?.dataset?.dsyWorker === '1' || (() => {
-    try { return window.sessionStorage.getItem('__GWD_WORKER__') === '1'; } catch { return false; }
-  })();
 
   let workerHooksStarted = false;
 
@@ -26,6 +16,7 @@
   const CHOICE_BTN_RE = /^(?:不允许|不允許|拒绝|拒絕|取消|始终允许|始終允許|允许一次|允許一次|在此对话中允许|允许|允許|Don['’]t\s*allow|Deny|Cancel|Always\s*allow|Allow\s*once|Allow\s*for\s*this\s*chat|Allow)$/i;
 
   const handledButtons = new WeakSet();
+  const expandedDisclosures = new WeakSet();
   let lastCardActionAt = 0;
   let lastDeniedTool = null;
 
@@ -42,6 +33,15 @@
     if (r.width === 0 || r.height === 0) return false;
     const st = window.getComputedStyle(el);
     return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+  }
+
+  function fireRealClick(el) {
+    if (!el) return;
+    for (const evtName of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+      try {
+        el.dispatchEvent(new MouseEvent(evtName, { bubbles: true, cancelable: true, composed: true, view: window }));
+      } catch {}
+    }
   }
 
   function extractNonIconText(node) {
@@ -123,13 +123,10 @@
     return parts.join(' ');
   }
 
-  const expandedDisclosures = new WeakSet();
-
   // Hard Lock #2: Single-shot confirmation card gatekeeper (NEVER clicks session-wide allow!)
   function processWorkerConfirmationCards() {
     if (!document.body) return false;
 
-    // Expand collapsed argument disclosures first so FORBIDDEN_WORKER_TOOL_RE can inspect tool parameters
     document.querySelectorAll(NATIVE_CARD_SEL).forEach((card) => {
       card.querySelectorAll('[aria-expanded="false"]').forEach((tr) => {
         if (!expandedDisclosures.has(tr) && !tr.disabled) {
@@ -210,7 +207,6 @@
       }
 
       if (isDsy && !forbiddenMatch) {
-        // Strictly pick "允许一次" (Allow once); fall back to plain "Allow" ONLY, NEVER "在此对话中允许" or "始终允许"!
         const chosen = group.find(x => x.isAllowOnce) || group.find(x => x.isAllowFallback);
         if (chosen) {
           handledButtons.add(chosen.btn);
@@ -359,6 +355,190 @@
     return null;
   }
 
+  function findModelPickerButton() {
+    const byTestId = document.querySelector('[data-test-id="bard-mode-menu-button"] button');
+    if (byTestId) return byTestId;
+    return Array.from(document.querySelectorAll('button, [role="button"]')).find(b =>
+      /(?:模式选择器|mode\s*selector|mode\s*picker|Gemini\s*(?:Carbon|Hydrogen|Neon|Argon|Pro|Auto|Flash))/i.test(
+        `${b.getAttribute('aria-label') || ''} ${b.textContent || ''}`
+      )
+    ) || null;
+  }
+
+  function readCurrentModelName(pickerBtn) {
+    if (!pickerBtn) return null;
+    const aria = String(pickerBtn.getAttribute('aria-label') || '');
+    const m = /[“"']([^”"']+)[”"']/.exec(aria);
+    if (m) return m[1].trim();
+    const raw = String(pickerBtn.textContent || '').replace(/\s+/g, ' ').trim();
+    return raw || null;
+  }
+
+  function buildModelPriorityMatchers(requestedModel) {
+    const norm = String(requestedModel || 'carbon').trim().toLowerCase();
+    const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (!norm || norm === 'carbon' || norm === 'deep' || norm === 'max' || norm === 'ultra') {
+      return [/carbon/i, /neon|argon/i, /\bpro\b/i, /hydrogen|flash/i, /自动|\bauto\b/i];
+    }
+    if (norm === 'neon' || norm === 'argon' || norm === 'pro' || norm === 'balanced') {
+      return [/neon|argon/i, /\bpro\b/i, /carbon/i, /hydrogen|flash/i, /自动|\bauto\b/i];
+    }
+    if (norm === 'hydrogen' || norm === 'fast' || norm === 'flash' || norm === 'lite') {
+      return [/hydrogen|flash/i, /自动|\bauto\b/i, /neon|argon/i];
+    }
+    if (norm === 'auto' || norm === '自动') {
+      return [/^(?:自动|auto)\b|根据需求调整/i, /hydrogen|flash/i];
+    }
+    return [new RegExp(esc(norm), 'i'), /carbon/i, /neon|argon/i, /hydrogen|flash/i];
+  }
+
+  function matchThinkingRegex(level) {
+    const norm = String(level || '').trim().toLowerCase();
+    if (norm === 'low' || norm === '低') return /(?:^|\s)(?:低|Low|极速|Fast)(?:\s|$)/i;
+    if (norm === 'medium' || norm === 'med' || norm === '中') return /(?:^|\s)(?:中|标准|均衡|Medium)(?:\s|$)/i;
+    if (norm === 'high' || norm === '高') return /(?:^|\s)(?:高|深入|High)(?:\s|$)/i;
+    if (norm === 'xhigh' || norm === '极高') return /(?:极高|超高|Extra\s*High|xhigh)/i;
+    return null;
+  }
+
+  async function closeCdkOverlays() {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, composed: true }));
+    const bd = document.querySelector('.cdk-overlay-backdrop');
+    if (bd) try { bd.click(); } catch {}
+    await new Promise(r => setTimeout(r, 150));
+  }
+
+  // Best-effort zero-focus switcher for Web Mode (任务 Task vs 对话 Chat), Model (Carbon/Neon/Hydrogen/Auto), and Thinking intensity
+  async function configureWebModeAndModel({
+    webMode = 'task',
+    model = 'carbon',
+    thinking = '',
+    skipModeSwitch = false,
+  } = {}) {
+    let actualWebMode = webMode;
+    let actualThinking = thinking ? String(thinking).toLowerCase() : null;
+
+    // Wait up to 3.6s for Angular to hydrate both mode segmented buttons (对话/任务) and model picker after fresh page load
+    let pickerBtn = null;
+    for (let w = 0; w < 20; w++) {
+      pickerBtn = findModelPickerButton();
+      const hasSeg = skipModeSwitch || document.querySelector('button.gem-segmented-button-action, button[role="tab"]');
+      if (pickerBtn && hasSeg) break;
+      await new Promise(r => setTimeout(r, 180));
+    }
+
+    // 1. Switch 对话 (Chat) vs 任务 (Task) segmented button on blank chat
+    if (!skipModeSwitch) {
+      const segBtns = Array.from(document.querySelectorAll('button.gem-segmented-button-action, button[role="tab"], mat-button-toggle button'));
+      const wantTask = String(webMode || 'task').toLowerCase() !== 'chat';
+      const targetRe = wantTask ? /^(?:任务|Tasks?)$/i : /^(?:对话|聊天|Chats?)$/i;
+      const modeBtn = segBtns.find(b => targetRe.test(String(b.textContent || '').replace(/\s+/g, ' ').trim()));
+      if (modeBtn) {
+        if (modeBtn.getAttribute('aria-pressed') !== 'true') {
+          fireRealClick(modeBtn);
+          await new Promise(r => setTimeout(r, 340));
+        }
+        actualWebMode = modeBtn.getAttribute('aria-pressed') === 'true' ? (wantTask ? 'task' : 'chat') : actualWebMode;
+      }
+    }
+
+    // 2. Select Model from bard-mode-menu-button (with graceful tier fallback for non-Ultra accounts)
+    pickerBtn = findModelPickerButton() || pickerBtn;
+    if (!pickerBtn) {
+      return { actual_web_mode: actualWebMode, actual_model: null, actual_thinking: null };
+    }
+
+    const matchers = buildModelPriorityMatchers(model);
+    const currentLabel = `${pickerBtn.getAttribute('aria-label') || ''} ${pickerBtn.textContent || ''}`;
+    const needThinkingClick = Boolean(thinking && actualWebMode === 'chat' && matchThinkingRegex(thinking));
+
+    // Fast-path 0ms skip if primary requested model is already active and no manual Chat thinking level change is requested
+    if (matchers[0].test(currentLabel) && !needThinkingClick) {
+      return {
+        actual_web_mode: actualWebMode,
+        actual_model: readCurrentModelName(pickerBtn),
+        actual_thinking: actualWebMode === 'task' ? 'task_auto' : (actualThinking || 'default'),
+      };
+    }
+
+    let chosenModelFallback = null;
+    try {
+      fireRealClick(pickerBtn);
+      let radioItems = [];
+      for (let i = 0; i < 8; i++) {
+        await new Promise(r => setTimeout(r, 90));
+        radioItems = Array.from(
+          document.querySelectorAll('.cdk-overlay-container gem-menu-item[role="menuitemradio"], [data-test-id="bard-mode-popover-menu"] [role="menuitemradio"]')
+        );
+        if (radioItems.length > 0) break;
+      }
+
+      if (radioItems.length > 0) {
+        let chosenItem = null;
+        for (const rx of matchers) {
+          chosenItem = radioItems.find(item => rx.test(String(item.textContent || '').replace(/\s+/g, ' ').trim()));
+          if (chosenItem) break;
+        }
+        if (chosenItem) {
+          const subTxt = String(chosenItem.querySelector('.sublabel')?.textContent || '').trim();
+          const mainTxt = String(chosenItem.querySelector('.label')?.textContent || chosenItem.textContent || '').replace(/\s+/g, ' ').trim();
+          chosenModelFallback = subTxt || mainTxt || null;
+          if (chosenItem.getAttribute('aria-checked') !== 'true') {
+            fireRealClick(chosenItem);
+            const innerBtn = chosenItem.querySelector('button');
+            if (innerBtn) fireRealClick(innerBtn);
+            await new Promise(r => setTimeout(r, 320));
+          }
+        }
+      }
+
+      // 3. Optional Thinking Intensity in Chat mode ("思考等级" -> 低 / 中 / 高)
+      if (needThinkingClick) {
+        const thinkRx = matchThinkingRegex(thinking);
+        if (!document.querySelector('[data-test-id="bard-mode-popover-menu"]')) {
+          const p2 = findModelPickerButton();
+          if (p2) {
+            fireRealClick(p2);
+            await new Promise(r => setTimeout(r, 280));
+          }
+        }
+        const expandItem = Array.from(
+          document.querySelectorAll('.cdk-overlay-container gem-menu-item.expandable, .cdk-overlay-container [role="menuitem"]')
+        ).find(el => /(?:思考等级|思考级别|Thinking\s*level)/i.test(String(el.textContent || '')));
+        if (expandItem && thinkRx) {
+          expandItem.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true, composed: true }));
+          fireRealClick(expandItem);
+          await new Promise(r => setTimeout(r, 280));
+          const levelItems = Array.from(
+            document.querySelectorAll('.cdk-overlay-container gem-menu-item, .cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container button')
+          );
+          const matchedLevel = levelItems.find(el => thinkRx.test(String(el.textContent || '').replace(/\s+/g, ' ').trim()));
+          if (matchedLevel) {
+            fireRealClick(matchedLevel);
+            await new Promise(r => setTimeout(r, 220));
+          }
+        }
+      }
+    } catch {
+      // Best-effort: never abort user task if Google changes menu markup
+    } finally {
+      await closeCdkOverlays();
+    }
+
+    let liveModelName = null;
+    for (let i = 0; i < 5; i++) {
+      const updatedPicker = findModelPickerButton();
+      liveModelName = readCurrentModelName(updatedPicker);
+      if (liveModelName) break;
+      await new Promise(r => setTimeout(r, 90));
+    }
+    return {
+      actual_web_mode: actualWebMode,
+      actual_model: liveModelName || chosenModelFallback || readCurrentModelName(pickerBtn),
+      actual_thinking: actualWebMode === 'task' ? 'task_auto' : (actualThinking || 'default'),
+    };
+  }
+
   function findDongshouyaMentionOption() {
     const roots = document.querySelectorAll(
       '.cdk-overlay-container, [role="listbox"], .mat-mdc-autocomplete-panel, mat-autocomplete-panel'
@@ -405,7 +585,6 @@
         return true;
       }
     }
-    // Close open @-mention popup if current Google account has not bound 动手鸭 yet
     el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, composed: true }));
     await new Promise(r => setTimeout(r, 120));
     return false;
@@ -443,14 +622,12 @@
     }
 
     if (mentionAttached) {
-      // Preserve the first <p> containing the live @动手鸭 mention chip and append task lines right below it!
       el.appendChild(frag);
     } else {
       el.replaceChildren(frag);
     }
     el.classList.remove('ql-blank');
 
-    // Move caret to the very end and insert a single space (no '\n'!) so Quill & Angular enable the Send button
     try {
       const sel = window.getSelection();
       const range = document.createRange();
@@ -465,7 +642,8 @@
     return { ok: true, mention_attached: mentionAttached };
   }
 
-  async function injectAndClickSend(promptText, mode = 'local_relay') {
+  async function injectAndClickSend(promptText, opts = {}) {
+    const mode = String(opts.mode || 'local_relay');
     lastDeniedTool = null;
     let box = null;
     for (let i = 0; i < 60; i++) {
@@ -474,6 +652,16 @@
       await new Promise(r => setTimeout(r, 200));
     }
     if (!box) throw new Error('Gemini 输入框未就绪（请确认浏览器已登录 gemini.google.com）');
+
+    const uiSelection = await configureWebModeAndModel({
+      webMode: opts.web_mode || 'task',
+      model: opts.model || 'carbon',
+      thinking: opts.thinking || '',
+      skipModeSwitch: Boolean(opts.skip_mode_switch),
+    });
+
+    // Re-locate composer box in case switching 对话 <-> 任务 re-mounted rich-textarea
+    box = findComposerBox() || box;
 
     const baselineTurns = getModelTurnNodes().length;
     const inj = await injectPromptZeroClipboard(box, promptText, mode);
@@ -490,7 +678,6 @@
       sendBtn.click();
     }
 
-    // Verify the message actually left the composer box (guards against unfocused Quill swallow)
     const didSubmit = () => {
       if (detectGenerating() || getModelTurnNodes().length > baselineTurns) return true;
       const curBox = findComposerBox();
@@ -502,7 +689,12 @@
     for (let check = 0; check < 10; check++) {
       await new Promise(r => setTimeout(r, 180));
       if (didSubmit()) {
-        return { ok: true, baseline_turn_count: baselineTurns, mention_attached: inj.mention_attached };
+        return {
+          ok: true,
+          baseline_turn_count: baselineTurns,
+          mention_attached: inj.mention_attached,
+          ...uiSelection,
+        };
       }
       if (check === 4) {
         const retryBtn = findSendButton();
@@ -514,8 +706,6 @@
   }
 
   function enableWorkerMode() {
-    isWorkerTab = true;
-    try { window.sessionStorage.setItem('__GWD_WORKER__', '1'); } catch {}
     if (document.documentElement) {
       document.documentElement.dataset.dsyWorker = '1';
     }
@@ -535,7 +725,6 @@
     }, 500);
   }
 
-  // Avoid duplicate listeners if programmatically injected via chrome.scripting.executeScript
   if (!window.__GWD_LISTENER_READY__) {
     window.__GWD_LISTENER_READY__ = true;
     chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -549,7 +738,7 @@
 
       if (msg.type === 'GWD_INJECT_AND_SEND') {
         enableWorkerMode();
-        injectAndClickSend(String(msg.prompt || ''), String(msg.mode || 'local_relay'))
+        injectAndClickSend(String(msg.prompt || ''), msg)
           .then(res => sendResponse(res))
           .catch(err => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
         return true;
@@ -576,7 +765,12 @@
     });
   }
 
-  if (isWorkerTab) {
-    enableWorkerMode();
-  }
+  // Hardened #54: ask background.js whether sender.tab.id is genuinely in workerPool (never trust URL params alone!)
+  try {
+    chrome.runtime.sendMessage({ type: 'GWD_CHECK_IS_WORKER' }, (res) => {
+      if (!chrome.runtime.lastError && res?.is_worker) {
+        enableWorkerMode();
+      }
+    });
+  } catch {}
 })();

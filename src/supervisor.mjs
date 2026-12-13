@@ -207,6 +207,9 @@ export class DockSupervisor {
     };
     this.config = {
       mode: 'local_relay', // 'local_relay' (【免费挡】) | 'dongshouya' (【满血挡】)
+      defaultWebMode: 'task', // 'task' (任务模式，默认) | 'chat' (聊天模式)
+      defaultModel: 'carbon', // 'carbon' (代码顶配，默认) | 'neon' | 'hydrogen' | 'auto'
+      defaultThinking: '',    // '' (默认) | 'low' | 'medium' | 'high' (聊天模式思考强度)
       dongshouyaConnected: false,
       dismissedPromo: false,
     };
@@ -281,9 +284,18 @@ export class DockSupervisor {
     return this;
   }
 
-  async setMode({ mode, dongshouyaConnected, dismissedPromo } = {}) {
+  async setMode({ mode, defaultWebMode, defaultModel, defaultThinking, dongshouyaConnected, dismissedPromo } = {}) {
     if (mode === 'local_relay' || mode === 'dongshouya') {
       this.config.mode = mode;
+    }
+    if (defaultWebMode === 'task' || defaultWebMode === 'chat') {
+      this.config.defaultWebMode = defaultWebMode;
+    }
+    if (typeof defaultModel === 'string' && defaultModel.trim()) {
+      this.config.defaultModel = defaultModel.trim().toLowerCase();
+    }
+    if (typeof defaultThinking === 'string') {
+      this.config.defaultThinking = defaultThinking.trim().toLowerCase();
     }
     if (typeof dongshouyaConnected === 'boolean') {
       this.config.dongshouyaConnected = dongshouyaConnected;
@@ -355,6 +367,8 @@ export class DockSupervisor {
         task_id: t.task_id,
         title: t.title,
         mode: t.mode,
+        web_mode: t.actual_web_mode || t.web_mode || 'task',
+        model: t.actual_model || t.requested_model || 'carbon',
         read_only: Boolean(t.read_only),
         status: t.status,
         continue_count: t.continue_count,
@@ -363,6 +377,9 @@ export class DockSupervisor {
       }));
     return {
       mode: this.config.mode,
+      default_web_mode: this.config.defaultWebMode || 'task',
+      default_model: this.config.defaultModel || 'carbon',
+      default_thinking: this.config.defaultThinking || '',
       dongshouya_connected: this.config.dongshouyaConnected,
       dismissed_promo: this.config.dismissedPromo,
       portal_url: DONGSHOUYA_PORTAL_URL,
@@ -435,6 +452,12 @@ export class DockSupervisor {
     const effectiveMode = (args.mode === 'dongshouya' || args.mode === 'local_relay')
       ? args.mode
       : this.config.mode;
+    const rawWebMode = String(args.web_mode || '').trim().toLowerCase();
+    const effectiveWebMode = (rawWebMode === 'chat' || rawWebMode === 'task')
+      ? rawWebMode
+      : (this.config.defaultWebMode || 'task');
+    const requestedModel = String(args.model || args.tier || this.config.defaultModel || 'carbon').trim().toLowerCase();
+    const requestedThinking = String(args.thinking || this.config.defaultThinking || '').trim().toLowerCase();
     const title = String(args.title || briefText.split(/\r?\n/)[0].slice(0, 48)).trim();
     const timeoutMs = Math.min(30, Math.max(1, Number(args.timeout_minutes || 15))) * 60_000;
 
@@ -529,6 +552,12 @@ export class DockSupervisor {
       task_id: taskId,
       title,
       mode: effectiveMode,
+      web_mode: effectiveWebMode,
+      requested_model: requestedModel,
+      requested_thinking: requestedThinking || null,
+      actual_web_mode: effectiveWebMode,
+      actual_model: null,
+      actual_thinking: null,
       read_only: readOnly,
       status: 'queued',
       created_at: now.toISOString(),
@@ -560,11 +589,17 @@ export class DockSupervisor {
         const slotRes = await this.callExtension('allocate_and_send', {
           task_id: taskId,
           mode: effectiveMode,
+          web_mode: effectiveWebMode,
+          model: requestedModel,
+          thinking: requestedThinking,
           prompt: promptToSend,
-        }, 25_000);
+        }, 28_000);
         record.worker_tab_id = slotRes.tab_id;
         record.baseline_turn_count = Number(slotRes.baseline_turn_count || 0);
         record.mention_attached = Boolean(slotRes.mention_attached);
+        record.actual_web_mode = slotRes.actual_web_mode || effectiveWebMode;
+        record.actual_model = slotRes.actual_model || null;
+        record.actual_thinking = slotRes.actual_thinking || null;
         record.status = 'running';
         record.turns_count = 1;
         record.last_prompt_sent_at = Date.now();
@@ -589,6 +624,9 @@ export class DockSupervisor {
       ok: true,
       task_id: taskId,
       mode: effectiveMode,
+      web_mode: effectiveWebMode,
+      requested_model: requestedModel,
+      requested_thinking: requestedThinking || null,
       read_only: readOnly,
       status: record.status,
       isolation_mode: draft.isolation_mode,
@@ -772,7 +810,8 @@ export class DockSupervisor {
           return;
         }
         record._idle_stable_ticks = Number(record._idle_stable_ticks || 1) + 1;
-        if (record._idle_stable_ticks < 2) {
+        const requiredStableTicks = record.web_mode === 'task' ? 4 : 2;
+        if (record._idle_stable_ticks < requiredStableTicks) {
           await this._saveTask(record);
           return;
         }
@@ -1041,6 +1080,10 @@ export class DockSupervisor {
           task_id: rec.task_id,
           title: rec.title,
           mode: rec.mode,
+          web_mode: rec.actual_web_mode || rec.web_mode || 'task',
+          requested_model: rec.requested_model || 'carbon',
+          actual_model: rec.actual_model || null,
+          actual_thinking: rec.actual_thinking || null,
           read_only: Boolean(rec.read_only),
           status: rec.status,
           continue_count: rec.continue_count,

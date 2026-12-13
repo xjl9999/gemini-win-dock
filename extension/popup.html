@@ -7,7 +7,7 @@
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      width: 348px;
+      width: 356px;
       padding: 14px;
       font: 12.5px/1.5 "Segoe UI", "Microsoft YaHei", sans-serif;
       background: #0f172a;
@@ -49,11 +49,33 @@
       border: 1px solid #334155;
       border-radius: 10px;
       padding: 10px 12px;
-      margin-bottom: 12px;
+      margin-bottom: 10px;
     }
-    .stats-title { font-size: 11px; color: #94a3b8; margin-bottom: 4px; }
+    .stats-title { font-size: 11px; color: #94a3b8; margin-bottom: 3px; }
     .stats-num { font-size: 14.5px; font-weight: 700; color: #38bdf8; }
     .stats-sub { font-size: 11px; color: #94a3b8; margin-top: 2px; }
+    .pref-row {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .pref-col {
+      flex: 1;
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 6px 8px;
+    }
+    .pref-lbl { font-size: 10.5px; color: #94a3b8; margin-bottom: 3px; }
+    .pref-sel {
+      width: 100%;
+      background: #0f172a;
+      color: #f8fafc;
+      border: 1px solid #475569;
+      border-radius: 5px;
+      padding: 3px 5px;
+      font-size: 11.5px;
+    }
     .mode-label { font-size: 11.5px; font-weight: 600; color: #cbd5e1; margin-bottom: 6px; }
     .mode-box {
       border: 1px solid #334155;
@@ -103,7 +125,7 @@
 <body>
   <div class="hdr">
     <div>
-      <div class="brand">GeminiDock-Win v1.1</div>
+      <div class="brand">GeminiDock-Win v1.2</div>
       <div class="sub">由【动手鸭】团队开源 · 纯后台零抢焦点</div>
     </div>
     <span class="pill" id="connPill">未连接</span>
@@ -118,6 +140,25 @@
     <div class="stats-title">本周省额度战报</div>
     <div class="stats-num" id="statsText">已省 0 轮主力额度 · 完工 0 单</div>
     <div class="stats-sub" id="lifetimeText">累计完工 0 单 · 累计省 0 轮</div>
+  </div>
+
+  <div class="pref-row">
+    <div class="pref-col">
+      <div class="pref-lbl">默认网页模式</div>
+      <select class="pref-sel" id="webModeSel">
+        <option value="task">任务模式 (Task)</option>
+        <option value="chat">聊天模式 (Chat)</option>
+      </select>
+    </div>
+    <div class="pref-col">
+      <div class="pref-lbl">默认模型挡位</div>
+      <select class="pref-sel" id="modelSel">
+        <option value="carbon">4 Carbon (代码顶配)</option>
+        <option value="neon">4 Neon (深度分析)</option>
+        <option value="hydrogen">4 Hydrogen (省流快手)</option>
+        <option value="auto">Auto (自动调节)</option>
+      </select>
+    </div>
   </div>
 
   <div class="mode-label">选择后台执行发动机挡位：</div>

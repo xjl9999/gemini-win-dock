@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +11,17 @@ import { DEFAULT_DOCK_PORT, getDefaultStateDir, loadOrCreateDockToken, startDock
 const HERE = dirname(fileURLToPath(import.meta.url));
 const EXT_DIR = resolve(HERE, '..', 'extension');
 const SELF_BIN = resolve(HERE, 'gemini-win-dock.mjs');
+
+async function writeConfigWithBackupAtomic(filePath, content) {
+  await mkdir(dirname(filePath), { recursive: true });
+  const exists = await stat(filePath).then(s => s.isFile(), () => false);
+  if (exists) {
+    await copyFile(filePath, `${filePath}.bak`).catch(() => {});
+  }
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  await writeFile(tmpPath, content, 'utf8');
+  await rename(tmpPath, filePath);
+}
 
 function parseFlags(argv) {
   const flags = {};
@@ -56,6 +67,7 @@ export async function startFullDaemon({
       if (route === 'promote') return supervisor.promote(body);
       if (route === 'discard') return supervisor.discard(body);
       if (route === 'prune') return supervisor.prune(body);
+      if (route === 'reload-ext') return hubRef.callExtension('reload_extension', {}, 5000);
       if (route === 'mode') return supervisor.setMode(body);
       if (route === 'resume-pool') return supervisor.resumePool();
       if (route === 'mcp-activity') return supervisor.recordMcpActivity(body);
@@ -102,10 +114,9 @@ async function setupAgentConfig({ agent = 'claude', dryRun = false } = {}) {
       '',
     ].join('\n');
     if (dryRun) return { ok: true, dry_run: true, agent: target, config_path: codexToml, snippet };
-    await mkdir(dirname(codexToml), { recursive: true });
     const existing = await readFile(codexToml, 'utf8').catch(() => '');
     if (!existing.includes('[mcp_servers.gemini_win_dock]')) {
-      await writeFile(codexToml, existing + snippet, 'utf8');
+      await writeConfigWithBackupAtomic(codexToml, existing + snippet);
     }
     return { ok: true, agent: target, config_path: codexToml };
   } else {
@@ -115,7 +126,6 @@ async function setupAgentConfig({ agent = 'claude', dryRun = false } = {}) {
   if (dryRun) {
     return { ok: true, dry_run: true, agent: target, config_path: configPath, mcp_entry: mcpEntry };
   }
-  await mkdir(dirname(configPath), { recursive: true });
   let obj = {};
   try { obj = JSON.parse(await readFile(configPath, 'utf8')); } catch {}
   obj.mcpServers = obj.mcpServers && typeof obj.mcpServers === 'object' ? obj.mcpServers : {};
@@ -134,7 +144,7 @@ async function setupAgentConfig({ agent = 'claude', dryRun = false } = {}) {
     obj.mcpServers['gemini-win-dock'] = mcpEntry;
   }
 
-  await writeFile(configPath, JSON.stringify(obj, null, 2) + '\n', 'utf8');
+  await writeConfigWithBackupAtomic(configPath, JSON.stringify(obj, null, 2) + '\n');
 
   // For Antigravity, also grant zero-popup auto-execution in ~/.gemini/config/config.json if present
   if (target === 'antigravity') {
@@ -151,7 +161,7 @@ async function setupAgentConfig({ agent = 'claude', dryRun = false } = {}) {
             agyObj.userSettings.globalPermissionGrants.allow.push(grant);
           }
         }
-        await writeFile(agyUserCfgPath, JSON.stringify(agyObj, null, 2) + '\n', 'utf8');
+        await writeConfigWithBackupAtomic(agyUserCfgPath, JSON.stringify(agyObj, null, 2) + '\n');
       }
     } catch {}
   }
@@ -202,6 +212,8 @@ async function runCli() {
       hub_running: Boolean(hubHealth?.ok),
       extension_connected: Boolean(hubHealth?.extension_connected),
       active_mode: hubHealth?.mode || 'local_relay (daemon not started yet; auto-starts on first MCP call)',
+      default_web_mode: hubHealth?.default_web_mode || 'task',
+      default_model: hubHealth?.default_model || 'carbon',
       extension_dir: EXT_DIR,
       dongshouya_upgrade_portal: DONGSHOUYA_PORTAL_URL,
     }, null, 2));
@@ -217,6 +229,24 @@ async function runCli() {
     return;
   }
 
+  if (cmd === 'set-defaults') {
+    const { token } = await ensureDaemonRunning({ port, stateDir });
+    const r = await callLocalHubHttp({
+      port,
+      token,
+      method: 'POST',
+      path: '/api/mode',
+      body: {
+        mode: flags.mode,
+        defaultWebMode: flags['web-mode'],
+        defaultModel: flags.model,
+        defaultThinking: flags.thinking,
+      },
+    });
+    console.log(JSON.stringify(r.data, null, 2));
+    return;
+  }
+
   if (['dispatch', 'status', 'promote', 'discard', 'prune', 'resume-pool'].includes(cmd)) {
     const { token } = await ensureDaemonRunning({ port, stateDir });
     const body = cmd === 'dispatch'
@@ -226,6 +256,9 @@ async function runCli() {
           files: flags.files ? String(flags.files).split(',').map(s => s.trim()).filter(Boolean) : [],
           verify_cmd: flags['verify-cmd'] || '',
           mode: flags.mode,
+          web_mode: flags['web-mode'],
+          model: flags.model,
+          thinking: flags.thinking,
           read_only: Boolean(flags['read-only']),
           wait_sec: Number(flags.wait || 0),
         }
@@ -246,15 +279,16 @@ async function runCli() {
   }
 
   console.log([
-    'GeminiDock-Win v1.1.0 — 由【动手鸭】团队开源的 Windows 纯后台 Gemini 编程副手',
+    'GeminiDock-Win v1.2.0 — 由【动手鸭】团队开源的 Windows 纯后台 Gemini 编程副手',
     '',
     'Commands:',
     '  gemini-win-dock daemon                            启动本机 127.0.0.1 守护中枢',
     '  gemini-win-dock mcp                               以 stdio MCP 模式供 Antigravity / Claude Code / Cursor / Codex 挂载',
-    '  gemini-win-dock doctor                            一键检查本机环境、插件连通状态与当前挡位',
-    '  gemini-win-dock setup-agent --agent <name>        自动写入客户端配置 (antigravity | claude | cursor | codex)',
-    '  gemini-win-dock dispatch --dir <path> --brief ... 命令行派发后台草稿任务（加 --read-only 开启零草稿秒审模式）',
-    '  gemini-win-dock status [--task-id <id>]           查询任务进度与本周省额度统计',
+    '  gemini-win-dock doctor                            一键检查本机环境、插件连通状态与默认模式/模型',
+    '  gemini-win-dock setup-agent --agent <name>        自动备份并原子写入客户端配置 (antigravity | claude | cursor | codex)',
+    '  gemini-win-dock set-defaults --web-mode task --model carbon  修改默认网页模式(task/chat)与模型挡位(carbon/neon/hydrogen)',
+    '  gemini-win-dock dispatch --dir <path> --brief ... [--web-mode task] [--model carbon] [--thinking high] [--read-only]',
+    '  gemini-win-dock status [--task-id <id>]           查询任务进度、实际生效模型与本周省额度统计',
     '  gemini-win-dock promote --task-id <id>            将跑通测试的草稿无损合并回主分支',
     '  gemini-win-dock discard --task-id <id>            一键丢弃草稿工作区（主仓零污染）',
     '  gemini-win-dock prune [--max-age-hours 24]        清理超期遗留的临时草稿目录与分支',
