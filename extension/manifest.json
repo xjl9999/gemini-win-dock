@@ -1,8 +1,13 @@
 {
   "manifest_version": 3,
   "name": "GeminiDock-Win (动手鸭开源后台编程副手)",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "将 Windows 端已订阅的 Gemini 网页变成纯后台、零抢鼠标、零碰剪贴板的隔离编程子代理（由【动手鸭】团队开源，默认零外网遥测）。",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
   "permissions": [
     "storage",
     "tabs",
@@ -19,7 +24,12 @@
   },
   "action": {
     "default_title": "GeminiDock-Win · 后台编程副手",
-    "default_popup": "popup.html"
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
   },
   "content_scripts": [
     {

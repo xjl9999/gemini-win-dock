@@ -6,6 +6,10 @@
 
   const connPill = document.getElementById('connPill');
   const statsText = document.getElementById('statsText');
+  const lifetimeText = document.getElementById('lifetimeText');
+  const pausedCard = document.getElementById('pausedCard');
+  const pausedReason = document.getElementById('pausedReason');
+  const resumeBtn = document.getElementById('resumeBtn');
   const modeFree = document.getElementById('modeFree');
   const modeDsy = document.getElementById('modeDsy');
   const tagFree = document.getElementById('tagFree');
@@ -24,6 +28,15 @@
     if (hub.portal_url) portalUrl = hub.portal_url;
     const st = hub.stats || {};
     statsText.textContent = `已省 ${st.weekly_turns_saved || 0} 轮主力额度 · 完工 ${st.weekly_tasks_completed || 0} 单`;
+    const lifeTasks = st.lifetime_tasks_completed ?? st.weekly_tasks_completed ?? 0;
+    const lifeTurns = st.lifetime_turns_saved ?? st.weekly_turns_saved ?? 0;
+    lifetimeText.textContent = `累计完工 ${lifeTasks} 单 · 累计省 ${lifeTurns} 轮（${st.week_key || '本周'}）`;
+
+    const isPaused = Boolean(st.pool_paused);
+    pausedCard.classList.toggle('show', isPaused);
+    if (isPaused) {
+      pausedReason.textContent = st.paused_reason || '连续任务异常，已自动触发护号熔断暂停派单。';
+    }
 
     const isDsy = hub.mode === 'dongshouya';
     modeFree.classList.toggle('active', !isDsy);
@@ -44,6 +57,12 @@
 
   modeDsy.addEventListener('click', () => {
     chrome.runtime.sendMessage({ type: 'POPUP_SET_MODE', payload: { mode: 'dongshouya' } }, () => {
+      chrome.runtime.sendMessage({ type: 'POPUP_GET_STATE' }, render);
+    });
+  });
+
+  resumeBtn.addEventListener('click', () => {
+    chrome.runtime.sendMessage({ type: 'POPUP_RESUME_POOL' }, () => {
       chrome.runtime.sendMessage({ type: 'POPUP_GET_STATE' }, render);
     });
   });

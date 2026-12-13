@@ -9,10 +9,10 @@
     new URLSearchParams(window.location.search).get('dsy_worker') === '1' ||
     window.location.hash.includes('dsy_worker=1');
   if (hasWorkerParam) {
-    try { window.sessionStorage.setItem('__GWD_WORKER__', '1'); } catch (_) {}
+    try { window.sessionStorage.setItem('__GWD_WORKER__', '1'); } catch {}
   }
   let isWorkerTab = hasWorkerParam || document.documentElement?.dataset?.dsyWorker === '1' || (() => {
-    try { return window.sessionStorage.getItem('__GWD_WORKER__') === '1'; } catch (_) { return false; }
+    try { return window.sessionStorage.getItem('__GWD_WORKER__') === '1'; } catch { return false; }
   })();
 
   let workerHooksStarted = false;
@@ -134,7 +134,7 @@
       card.querySelectorAll('[aria-expanded="false"]').forEach((tr) => {
         if (!expandedDisclosures.has(tr) && !tr.disabled) {
           expandedDisclosures.add(tr);
-          try { tr.click(); } catch (_) {}
+          try { tr.click(); } catch {}
         }
       });
     });
@@ -159,7 +159,7 @@
 
     const cardGroups = new Map();
     for (const cand of choiceCandidates) {
-      let matchedCard = typeof cand.btn.closest === 'function' ? cand.btn.closest(NATIVE_CONFIRM_CARD_SEL) : null;
+      let matchedCard = typeof cand.btn.closest === 'function' ? cand.btn.closest(NATIVE_CARD_SEL) : null;
       if (!matchedCard) {
         let cur = getParentAcrossShadow(cand.btn);
         for (let hop = 0; hop < 10 && cur; hop++) {
@@ -204,7 +204,7 @@
         if (deny) {
           handledButtons.add(deny.btn);
           lastDeniedTool = forbiddenMatch[0];
-          queueMicrotask(() => { try { deny.btn.click(); } catch (_) {} });
+          queueMicrotask(() => { try { deny.btn.click(); } catch {} });
           continue;
         }
       }
@@ -215,7 +215,7 @@
         if (chosen) {
           handledButtons.add(chosen.btn);
           lastCardActionAt = Date.now();
-          queueMicrotask(() => { try { chosen.btn.click(); } catch (_) {} });
+          queueMicrotask(() => { try { chosen.btn.click(); } catch {} });
           continue;
         }
       }
@@ -231,10 +231,12 @@
     const stopSelectors = [
       '.input-area-container .stop-icon',
       '.send-button-container .stop-icon',
-      'button.send-button[aria-label*="Stop"]',
+      'button.send-button[aria-label*="Stop" i]',
       'button.send-button[aria-label*="停止"]',
       'button[aria-label*="停止回答"]',
-      'button[aria-label*="Stop response"]',
+      'button[aria-label*="停止生成"]',
+      'button[aria-label*="Stop response" i]',
+      'button[aria-label*="Stop generating" i]',
       'mat-icon[fonticon="stop"]',
       'mat-icon[data-mat-icon-name="stop"]',
       'model-response .thinking-indicator',
@@ -244,19 +246,22 @@
     for (const sel of stopSelectors) {
       const nodes = document.querySelectorAll(sel);
       for (const n of nodes) {
-        const target = n.closest('button') || n;
-        if (isVisible(target)) return true;
+        if (!isVisible(n)) continue;
+        const parentBtn = n.closest('button');
+        if (parentBtn && !isVisible(parentBtn)) continue;
+        return true;
       }
     }
     return false;
   }
 
   function getModelTurnNodes() {
+    const topTurns = Array.from(document.querySelectorAll('model-response'));
+    if (topTurns.length > 0) return topTurns;
     const selectors = [
-      'model-response message-content',
-      'model-response .model-response-text',
-      'model-response .markdown-main-panel',
-      'model-response',
+      '.model-response-text',
+      '.markdown-main-panel',
+      'message-content',
     ];
     for (const sel of selectors) {
       const list = Array.from(document.querySelectorAll(sel));
@@ -265,26 +270,58 @@
     return [];
   }
 
+  const BLOCK_TAGS = new Set(['P', 'DIV', 'PRE', 'LI', 'TR', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE', 'SECTION', 'ARTICLE', 'CODE-BLOCK']);
+
+  function walkFormattedText(node, hiddenSet) {
+    if (!node || hiddenSet.has(node)) return '';
+    if (node.nodeType === 3) return node.nodeValue || '';
+    if (node.nodeType !== 1) return '';
+    const tag = (node.tagName || '').toUpperCase();
+    if (tag === 'BR') return '\n';
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'MAT-ICON' || tag === 'BUTTON') return '';
+    let acc = '';
+    const kids = node.childNodes || [];
+    for (let i = 0; i < kids.length; i++) {
+      acc += walkFormattedText(kids[i], hiddenSet);
+    }
+    if (BLOCK_TAGS.has(tag) && !acc.endsWith('\n')) {
+      acc += '\n';
+    }
+    return acc;
+  }
+
   function extractLatestReply() {
     const turns = getModelTurnNodes();
-    if (!turns.length) return { turn_count: 0, latest_reply: '' };
+    if (!turns.length) return { turn_count: 0, latest_reply: '', thoughts_len: 0 };
     const last = turns[turns.length - 1];
-    // Read innerText from the LIVE connected DOM element (temporary display:none on noise children)
-    // so Chromium preserves real block & <pre><code> line breaks instead of collapsing detached cloneNode textContent!
-    const noiseEls = last.querySelectorAll
-      ? Array.from(last.querySelectorAll('model-thoughts, .thoughts-container, .thinking-panel, remy-confirmation-card-v2, button, mat-icon, style, script'))
+    const thoughtEls = last.querySelectorAll
+      ? Array.from(last.querySelectorAll('model-thoughts, .thoughts-container, .thinking-panel'))
       : [];
+    let thoughtsLen = 0;
+    for (const tEl of thoughtEls) {
+      thoughtsLen += String(tEl.textContent || '').length;
+    }
+
+    const noiseEls = last.querySelectorAll
+      ? Array.from(last.querySelectorAll('model-thoughts, .thoughts-container, .thinking-panel, remy-confirmation-card-v2, .code-block-decoration, .code-block-header, .cdk-visually-hidden, .sr-only, message-actions, response-container-footer, button, mat-icon, style, script'))
+      : [];
+    const hiddenSet = new Set(noiseEls);
     const savedDisplay = noiseEls.map(el => el.style.display);
     let txt = '';
     try {
       for (const el of noiseEls) el.style.display = 'none';
-      txt = String(last.innerText || last.textContent || '').trim();
+      txt = String(last.innerText || '').trim();
     } finally {
       for (let i = 0; i < noiseEls.length; i++) {
         noiseEls[i].style.display = savedDisplay[i];
       }
     }
-    return { turn_count: turns.length, latest_reply: txt };
+    const fallbackTxt = walkFormattedText(last, hiddenSet).replace(/\n{3,}/g, '\n\n').trim();
+    if (fallbackTxt.length > txt.length * 1.25) {
+      txt = fallbackTxt;
+    }
+    txt = txt.replace(/^(?:Gemini\s*说|Gemini\s*said)\s*\r?\n+/i, '').trim();
+    return { turn_count: turns.length, latest_reply: txt, thoughts_len: thoughtsLen };
   }
 
   function findComposerBox() {
@@ -353,7 +390,7 @@
       sel.removeAllRanges();
       sel.addRange(range);
       document.execCommand('insertText', false, '@动手鸭');
-    } catch (_) {
+    } catch {
       return false;
     }
 
@@ -422,7 +459,7 @@
       sel.removeAllRanges();
       sel.addRange(range);
       document.execCommand('insertText', false, ' ');
-    } catch (_) {}
+    } catch {}
 
     el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertFromPaste', data: cleanText }));
     return { ok: true, mention_attached: mentionAttached };
@@ -452,12 +489,33 @@
     } else {
       sendBtn.click();
     }
-    return { ok: true, baseline_turn_count: baselineTurns, mention_attached: inj.mention_attached };
+
+    // Verify the message actually left the composer box (guards against unfocused Quill swallow)
+    const didSubmit = () => {
+      if (detectGenerating() || getModelTurnNodes().length > baselineTurns) return true;
+      const curBox = findComposerBox();
+      if (!curBox) return false;
+      if (curBox.classList?.contains('ql-blank')) return true;
+      return String(curBox.textContent || '').trim().length === 0;
+    };
+
+    for (let check = 0; check < 10; check++) {
+      await new Promise(r => setTimeout(r, 180));
+      if (didSubmit()) {
+        return { ok: true, baseline_turn_count: baselineTurns, mention_attached: inj.mention_attached };
+      }
+      if (check === 4) {
+        const retryBtn = findSendButton();
+        if (retryBtn) retryBtn.click();
+        else box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, composed: true }));
+      }
+    }
+    throw new Error('后台输入框点击发送未触发提交，将自动刷新打工页重试');
   }
 
   function enableWorkerMode() {
     isWorkerTab = true;
-    try { window.sessionStorage.setItem('__GWD_WORKER__', '1'); } catch (_) {}
+    try { window.sessionStorage.setItem('__GWD_WORKER__', '1'); } catch {}
     if (document.documentElement) {
       document.documentElement.dataset.dsyWorker = '1';
     }
@@ -501,7 +559,7 @@
         enableWorkerMode();
         const hasUnhandled = processWorkerConfirmationCards();
         const generating = detectGenerating();
-        const { turn_count, latest_reply } = extractLatestReply();
+        const { turn_count, latest_reply, thoughts_len } = extractLatestReply();
         sendResponse({
           ok: true,
           generating,
@@ -509,6 +567,7 @@
           denied_forbidden_tool: lastDeniedTool,
           turn_count,
           latest_reply,
+          thoughts_len,
         });
         return false;
       }

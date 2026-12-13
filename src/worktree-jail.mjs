@@ -8,7 +8,7 @@ import { getDefaultStateDir } from './ws-hub.mjs';
 const execFileAsync = promisify(execFile);
 
 const DANGEROUS_PATTERNS = [
-  { re: /\brm\s+-rf\s+[\/\\]/i, reason: 'Destructive root rm -rf blocked' },
+  { re: /\brm\s+-rf\s+[/\\]/i, reason: 'Destructive root rm -rf blocked' },
   { re: /\bformat\s+[a-z]:/i, reason: 'Disk format command blocked' },
   { re: /\bgit\s+push\b[^\n]*--force\b[^\n]*\b(main|master)\b/i, reason: 'Force-push to main/master blocked' },
   { re: /\b(?:del|erase|remove-item)\b[^\n]*-recurse[^\n]*[cdef]:\\windows/i, reason: 'System directory deletion blocked' },
@@ -187,26 +187,32 @@ export async function createIsolatedDraft({
     let copiedEnvFiles = [];
 
     if (gitRoot) {
-      baseCommit = (await runGit(gitRoot, ['rev-parse', 'HEAD'])).stdout;
-      draftBranch = `gwd-draft/${taskId}`;
-      await runGit(gitRoot, ['worktree', 'add', '-b', draftBranch, draftRoot, 'HEAD'], 25_000);
-      isolationMode = 'git_worktree';
-      const relSub = relative(gitRoot, absSource);
-      const effectiveWorkDir = relSub && !relSub.startsWith('..') ? join(draftRoot, relSub) : draftRoot;
-      copiedEnvFiles = await copyEnvAndWorktreeIncludes(absSource, effectiveWorkDir);
-      return {
-        task_id: taskId,
-        source_dir: absSource,
-        git_root: gitRoot,
-        repo_hub_dir: repoHubDir,
-        draft_root: draftRoot,
-        working_dir: effectiveWorkDir,
-        isolation_mode: isolationMode,
-        draft_branch: draftBranch,
-        base_commit: baseCommit,
-        ancestor_node_modules_bridged: bridgedNodeModules,
-        copied_env_files: copiedEnvFiles,
-      };
+      const headCommit = await runGit(gitRoot, ['rev-parse', '--verify', 'HEAD'], 5000)
+        .then(r => r.stdout)
+        .catch(() => '');
+      if (headCommit) {
+        baseCommit = headCommit;
+        draftBranch = `gwd-draft/${taskId}`;
+        await runGit(gitRoot, ['worktree', 'add', '-b', draftBranch, draftRoot, 'HEAD'], 25_000);
+        isolationMode = 'git_worktree';
+        const relSub = relative(gitRoot, absSource);
+        const effectiveWorkDir = relSub && !relSub.startsWith('..') ? join(draftRoot, relSub) : draftRoot;
+        copiedEnvFiles = await copyEnvAndWorktreeIncludes(absSource, effectiveWorkDir);
+        return {
+          task_id: taskId,
+          source_dir: absSource,
+          git_root: gitRoot,
+          repo_hub_dir: repoHubDir,
+          draft_root: draftRoot,
+          working_dir: effectiveWorkDir,
+          isolation_mode: isolationMode,
+          draft_branch: draftBranch,
+          base_commit: baseCommit,
+          ancestor_node_modules_bridged: bridgedNodeModules,
+          copied_env_files: copiedEnvFiles,
+        };
+      }
+      // Unborn git repository with 0 commits: gracefully fall back to isolated directory_copy
     }
 
     await copyPlainDirectoryIsolated(absSource, draftRoot);
@@ -342,7 +348,19 @@ export async function promoteDraft(draftRecord) {
     }
 
     const nullHook = process.platform === 'win32' ? 'NUL' : '/dev/null';
-    await runGit(draftRecord.git_root, ['-c', `core.hooksPath=${nullHook}`, 'merge', '--no-ff', '-m', `Merge GeminiDock-Win draft ${draftRecord.task_id}`, draftRecord.draft_branch], 20_000);
+    try {
+      await runGit(draftRecord.git_root, ['-c', `core.hooksPath=${nullHook}`, 'merge', '--no-ff', '-m', `Merge GeminiDock-Win draft ${draftRecord.task_id}`, draftRecord.draft_branch], 20_000);
+    } catch (mergeErr) {
+      // Immediately abort failed merge so the user's main working tree is NEVER left with conflict markers!
+      await runGit(draftRecord.git_root, ['merge', '--abort'], 8000).catch(() => {});
+      throw Object.assign(
+        new Error(
+          `Merge conflict detected while promoting ${draftRecord.draft_branch} (main branch moved ahead on overlapping lines). ` +
+          `Auto-ran 'git merge --abort' to keep main branch 100% clean; draft files remain preserved at ${draftRecord.working_dir}.`,
+        ),
+        { code: 'MERGE_CONFLICT_ABORTED_SAFELY', cause: mergeErr },
+      );
+    }
 
     await runGit(draftRecord.git_root, ['worktree', 'remove', '--force', draftRecord.draft_root], 15_000).catch(() => {});
     await runGit(draftRecord.git_root, ['branch', '-D', draftRecord.draft_branch], 8000).catch(() => {});
@@ -357,6 +375,9 @@ export async function promoteDraft(draftRecord) {
 }
 
 export async function discardDraft(draftRecord) {
+  if (!draftRecord?.draft_root) {
+    return { ok: true, discarded: true, task_id: draftRecord?.task_id || null, read_only: true };
+  }
   const anchor = draftRecord.git_root || draftRecord.source_dir;
   return withRepoLock(anchor, async () => {
     if (draftRecord.isolation_mode === 'git_worktree' && draftRecord.git_root) {
@@ -370,3 +391,84 @@ export async function discardDraft(draftRecord) {
     return { ok: true, discarded: true, task_id: draftRecord.task_id };
   });
 }
+
+async function resolveWorktreeGitRootFromDotGit(draftRoot) {
+  try {
+    const raw = await readFile(join(draftRoot, '.git'), 'utf8');
+    const m = /^gitdir:\s*(.+)$/im.exec(raw.trim());
+    if (!m) return null;
+    const gitWorktreeMetaDir = resolve(draftRoot, m[1].trim());
+    // <repo>/.git/worktrees/<name> -> up 3 levels is <repo>
+    const candidateRoot = resolve(gitWorktreeMetaDir, '..', '..', '..');
+    const top = await findGitRoot(candidateRoot);
+    return top;
+  } catch {
+    return null;
+  }
+}
+
+export async function pruneStaleSandboxes({
+  stateDir = getDefaultStateDir(),
+  targetDir = null,
+  maxAgeHours = 24,
+  protectedDraftRoots = new Set(),
+} = {}) {
+  const thresholdMs = Math.max(0, Number(maxAgeHours ?? 24)) * 3600_000;
+  const now = Date.now();
+  const protectedNorm = new Set(
+    [...protectedDraftRoots].filter(Boolean).map(p => resolve(p).toLowerCase()),
+  );
+
+  const bases = new Set();
+  const defaultHomeState = getDefaultStateDir();
+  if (resolve(stateDir) !== resolve(defaultHomeState)) {
+    bases.add(join(resolve(stateDir), 'gwd_sandboxes'));
+  }
+  if (targetDir) {
+    const absTarget = resolve(targetDir);
+    const gitRoot = await findGitRoot(absTarget);
+    const anchor = gitRoot || absTarget;
+    bases.add(join(resolve(anchor, '..'), '_gwd_sandboxes'));
+  }
+
+  const pruned = [];
+  const touchedGitRoots = new Set();
+
+  for (const base of bases) {
+    const repoHubs = await readdir(base, { withFileTypes: true }).catch(() => []);
+    for (const hubEnt of repoHubs) {
+      if (!hubEnt.isDirectory()) continue;
+      const wtParent = join(base, hubEnt.name, 'worktrees');
+      const drafts = await readdir(wtParent, { withFileTypes: true }).catch(() => []);
+      for (const dEnt of drafts) {
+        if (!dEnt.isDirectory()) continue;
+        const draftRoot = resolve(wtParent, dEnt.name);
+        if (protectedNorm.has(draftRoot.toLowerCase())) continue;
+
+        const st = await stat(draftRoot).catch(() => null);
+        if (!st) continue;
+        if (thresholdMs > 0 && now - st.mtimeMs < thresholdMs) continue;
+
+        const motherGit = await resolveWorktreeGitRootFromDotGit(draftRoot);
+        if (motherGit) {
+          touchedGitRoots.add(motherGit);
+          await runGit(motherGit, ['worktree', 'remove', '--force', draftRoot], 15_000).catch(() => {});
+          await runGit(motherGit, ['branch', '-D', `gwd-draft/${dEnt.name}`], 8000).catch(() => {});
+        }
+        await rm(draftRoot, { recursive: true, force: true }).catch(() => {});
+        pruned.push({ task_id: dEnt.name, draft_root: draftRoot });
+      }
+    }
+  }
+
+  for (const gitRoot of touchedGitRoots) {
+    await runGit(gitRoot, ['worktree', 'prune'], 8000).catch(() => {});
+  }
+
+  return {
+    ok: true,
+    pruned_count: pruned.length,
+    pruned,
+  };
+}
+

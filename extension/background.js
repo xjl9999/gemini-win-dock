@@ -2,7 +2,7 @@ const DEFAULT_PORT = 18792;
 const HEARTBEAT_MS = 20_000; // Hard Lock #3: <30s MV3 idle threshold keeps WS permanently alive!
 const MAX_WORKER_TABS = 2;    // Hard Lock #1: Hard cap <= 2 worker tabs to protect Google account
 const MAX_TAB_REUSE = 3;      // Rotate to fresh blank chat after 3 tasks to prevent context bloat
-const WORKER_URL = 'https://gemini.google.com/app?dsy_worker=1#dsy_worker=1';
+const freshWorkerUrl = () => `https://gemini.google.com/app?dsy_worker=1&_gwd_t=${Date.now()}#dsy_worker=1`;
 const TOKEN_RE = /^[A-Za-z0-9_-]{24,256}$/;
 
 let ws = null;
@@ -11,9 +11,76 @@ let connectPromise = null;
 let lastHubStatus = null;
 let lastError = null;
 let workerWindowId = null;
+let rehydratePromise = null;
 
-// tabId -> { tabId, busy: boolean, taskId: string|null, uses: number }
+// tabId -> { tabId, busy: boolean, taskId: string|null, uses: number, lastMode?: string }
 const workerPool = new Map();
+
+async function savePoolState() {
+  if (!chrome.storage?.session) return;
+  try {
+    await chrome.storage.session.set({
+      gwdPoolState: {
+        workerWindowId,
+        slots: Array.from(workerPool.values()),
+      },
+    });
+  } catch {}
+}
+
+async function rehydratePoolOnce() {
+  if (rehydratePromise) return rehydratePromise;
+  rehydratePromise = (async () => {
+    try {
+      if (chrome.storage?.session) {
+        const saved = await chrome.storage.session.get('gwdPoolState').catch(() => ({}));
+        const st = saved?.gwdPoolState;
+        if (st && typeof st === 'object') {
+          if (typeof st.workerWindowId === 'number') {
+            const winOk = await chrome.windows.get(st.workerWindowId).then(() => true, () => false);
+            if (winOk) workerWindowId = st.workerWindowId;
+          }
+          if (Array.isArray(st.slots)) {
+            for (const sl of st.slots) {
+              if (!sl?.tabId) continue;
+              const tab = await chrome.tabs.get(sl.tabId).catch(() => null);
+              if (tab?.id) {
+                workerPool.set(tab.id, {
+                  tabId: tab.id,
+                  busy: false,
+                  taskId: null,
+                  uses: Number(sl.uses || 0),
+                  lastMode: sl.lastMode || undefined,
+                });
+              }
+            }
+          }
+        }
+      }
+
+      // Also adopt any orphaned 🤖副手 / ?dsy_worker=1 tabs across MV3 extension reloads so tabs NEVER leak > 2!
+      const openGemTabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' }).catch(() => []);
+      for (const tab of openGemTabs) {
+        if (!tab?.id || workerPool.has(tab.id)) continue;
+        const u = String(tab.url || '');
+        const ttl = String(tab.title || '');
+        const isWorker = u.includes('dsy_worker=1') || ttl.startsWith('🤖副手');
+        if (!isWorker) continue;
+        if (workerPool.size < MAX_WORKER_TABS) {
+          if (workerWindowId === null && typeof tab.windowId === 'number') {
+            workerWindowId = tab.windowId;
+          }
+          // Force a clean reload to WORKER_URL on first use after extension reload so MAIN-world keep-awake.js attaches fresh
+          workerPool.set(tab.id, { tabId: tab.id, busy: false, taskId: null, uses: MAX_TAB_REUSE });
+        } else {
+          await chrome.tabs.remove(tab.id).catch(() => {});
+        }
+      }
+      await savePoolState();
+    } catch {}
+  })();
+  return rehydratePromise;
+}
 
 async function readBundledToken() {
   try {
@@ -56,10 +123,16 @@ function waitForTabComplete(tabId, timeoutMs = 20_000) {
 }
 
 async function pruneClosedWorkerTabs() {
+  await rehydratePoolOnce();
+  let changed = false;
   for (const [tid] of Array.from(workerPool.entries())) {
     const alive = await chrome.tabs.get(tid).then(t => Boolean(t?.id), () => false);
-    if (!alive) workerPool.delete(tid);
+    if (!alive) {
+      workerPool.delete(tid);
+      changed = true;
+    }
   }
+  if (changed) await savePoolState();
 }
 
 async function createDedicatedWorkerTab() {
@@ -69,9 +142,10 @@ async function createDedicatedWorkerTab() {
   }
 
   let tab;
+  const targetUrl = freshWorkerUrl();
   if (workerWindowId === null) {
     const win = await chrome.windows.create({
-      url: WORKER_URL,
+      url: targetUrl,
       focused: false,
       state: 'minimized',
       type: 'normal',
@@ -81,7 +155,7 @@ async function createDedicatedWorkerTab() {
   } else {
     tab = await chrome.tabs.create({
       windowId: workerWindowId,
-      url: WORKER_URL,
+      url: targetUrl,
       active: false,
     });
   }
@@ -91,6 +165,7 @@ async function createDedicatedWorkerTab() {
   await waitForTabComplete(tab.id);
   const slot = { tabId: tab.id, busy: false, taskId: null, uses: 0 };
   workerPool.set(tab.id, slot);
+  await savePoolState();
   return slot;
 }
 
@@ -104,9 +179,10 @@ async function acquireWorkerSlot(requestedTabId = null, requestedMode = 'local_r
   for (const slot of workerPool.values()) {
     if (!slot.busy) {
       if (slot.uses >= MAX_TAB_REUSE || (slot.lastMode && slot.lastMode !== requestedMode)) {
-        await chrome.tabs.update(slot.tabId, { url: WORKER_URL, autoDiscardable: false }).catch(() => {});
+        await chrome.tabs.update(slot.tabId, { url: freshWorkerUrl(), autoDiscardable: false }).catch(() => {});
         await waitForTabComplete(slot.tabId);
         slot.uses = 0;
+        await savePoolState();
       }
       return slot;
     }
@@ -153,14 +229,27 @@ async function handleHubCommand(action, params = {}) {
     slot.taskId = params.task_id || null;
     slot.lastMode = mode;
     slot.uses += 1;
+    await savePoolState();
     try {
-      const res = await sendTabMessageWithRetry(slot.tabId, {
+      let res = await sendTabMessageWithRetry(slot.tabId, {
         type: 'GWD_INJECT_AND_SEND',
         mode,
         prompt: params.prompt || '',
       }, 6);
+      if (!res?.ok && !params.tab_id) {
+        // Self-heal stale/frozen background tab once by forcing a fresh nonce navigation
+        await chrome.tabs.update(slot.tabId, { url: freshWorkerUrl(), autoDiscardable: false }).catch(() => {});
+        await waitForTabComplete(slot.tabId);
+        slot.uses = 1;
+        res = await sendTabMessageWithRetry(slot.tabId, {
+          type: 'GWD_INJECT_AND_SEND',
+          mode,
+          prompt: params.prompt || '',
+        }, 6);
+      }
       if (!res?.ok) {
         slot.busy = false;
+        await savePoolState();
         throw new Error(res?.error || '塞入后台提示词失败');
       }
       return {
@@ -171,6 +260,7 @@ async function handleHubCommand(action, params = {}) {
       };
     } catch (err) {
       slot.busy = false;
+      await savePoolState();
       throw err;
     }
   }
@@ -195,10 +285,12 @@ async function handleHubCommand(action, params = {}) {
   }
 
   if (action === 'release_tab') {
+    await rehydratePoolOnce();
     const slot = workerPool.get(Number(params.tab_id));
     if (slot) {
       slot.busy = false;
       slot.taskId = null;
+      await savePoolState();
     }
     return { ok: true };
   }
@@ -236,7 +328,7 @@ async function ensureWsConnected() {
 
     ws = sock;
     const timer = setTimeout(() => {
-      try { sock.close(); } catch (_) {}
+      try { sock.close(); } catch {}
       done(null);
     }, 4500);
 
@@ -261,7 +353,7 @@ async function ensureWsConnected() {
         clearTimeout(timer);
         authenticated = false;
         lastError = msg.error || '本机令牌不匹配';
-        try { sock.close(); } catch (_) {}
+        try { sock.close(); } catch {}
         done(null);
         return;
       }
@@ -301,11 +393,12 @@ async function ensureWsConnected() {
   return connectPromise;
 }
 
-// 20s heartbeat keeps MV3 Service Worker & WebSocket permanently online
+// 20s heartbeat + chrome.runtime.getPlatformInfo() resets MV3 30s idle timer & keeps WebSocket permanently online
 setInterval(async () => {
+  await chrome.runtime.getPlatformInfo().catch(() => null);
   const sock = await ensureWsConnected();
   if (sock && sock.readyState === WebSocket.OPEN && authenticated) {
-    try { sock.send(JSON.stringify({ type: 'ping', id: String(Date.now()) })); } catch (_) {}
+    try { sock.send(JSON.stringify({ type: 'ping', id: String(Date.now()) })); } catch {}
   }
 }, HEARTBEAT_MS);
 
@@ -315,7 +408,9 @@ chrome.alarms.onAlarm.addListener((a) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  workerPool.delete(tabId);
+  if (workerPool.delete(tabId)) {
+    void savePoolState();
+  }
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -347,9 +442,25 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       sendResponse({ ok: true, hub: lastHubStatus });
       return;
     }
+    if (msg?.type === 'POPUP_RESUME_POOL') {
+      const sock = await ensureWsConnected();
+      if (!sock) {
+        sendResponse({ ok: false, error: lastError || '本机守护服务尚未启动' });
+        return;
+      }
+      const id = 'evt_resume_' + Date.now();
+      sock.send(JSON.stringify({ type: 'ext_event', id, event: 'resume_pool', payload: {} }));
+      if (lastHubStatus?.stats) {
+        lastHubStatus.stats.pool_paused = false;
+        lastHubStatus.stats.consecutive_failures = 0;
+        lastHubStatus.stats.paused_reason = null;
+      }
+      sendResponse({ ok: true, hub: lastHubStatus });
+      return;
+    }
     sendResponse({ ok: false, error: 'Unknown popup message' });
   })();
   return true;
 });
 
-void ensureWsConnected();
+void rehydratePoolOnce().then(() => ensureWsConnected());

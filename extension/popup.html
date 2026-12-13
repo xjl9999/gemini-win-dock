@@ -21,6 +21,29 @@
       background: #1e293b; color: #94a3b8; border: 1px solid #334155;
     }
     .pill.on { background: #052e16; color: #4ade80; border-color: #166534; }
+    .paused-card {
+      display: none;
+      background: #450a0a;
+      border: 1px solid #b91c1c;
+      border-radius: 10px;
+      padding: 9px 11px;
+      margin-bottom: 10px;
+      font-size: 11.5px;
+      color: #fecaca;
+    }
+    .paused-card.show { display: block; }
+    .resume-btn {
+      margin-top: 6px;
+      width: 100%;
+      padding: 5px 10px;
+      border-radius: 6px;
+      border: 1px solid #ef4444;
+      background: #dc2626;
+      color: #fff;
+      font-weight: 600;
+      font-size: 11.5px;
+      cursor: pointer;
+    }
     .stats-card {
       background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
       border: 1px solid #334155;
@@ -29,7 +52,8 @@
       margin-bottom: 12px;
     }
     .stats-title { font-size: 11px; color: #94a3b8; margin-bottom: 4px; }
-    .stats-num { font-size: 15px; font-weight: 700; color: #38bdf8; }
+    .stats-num { font-size: 14.5px; font-weight: 700; color: #38bdf8; }
+    .stats-sub { font-size: 11px; color: #94a3b8; margin-top: 2px; }
     .mode-label { font-size: 11.5px; font-weight: 600; color: #cbd5e1; margin-bottom: 6px; }
     .mode-box {
       border: 1px solid #334155;
@@ -79,15 +103,21 @@
 <body>
   <div class="hdr">
     <div>
-      <div class="brand">GeminiDock-Win</div>
+      <div class="brand">GeminiDock-Win v1.1</div>
       <div class="sub">由【动手鸭】团队开源 · 纯后台零抢焦点</div>
     </div>
     <span class="pill" id="connPill">未连接</span>
   </div>
 
+  <div class="paused-card" id="pausedCard">
+    <div id="pausedReason">已触发连续异常熔断保护暂停派单。</div>
+    <button type="button" class="resume-btn" id="resumeBtn">一键解除熔断 · 恢复派单池</button>
+  </div>
+
   <div class="stats-card">
     <div class="stats-title">本周省额度战报</div>
     <div class="stats-num" id="statsText">已省 0 轮主力额度 · 完工 0 单</div>
+    <div class="stats-sub" id="lifetimeText">累计完工 0 单 · 累计省 0 轮</div>
   </div>
 
   <div class="mode-label">选择后台执行发动机挡位：</div>
@@ -97,7 +127,7 @@
       <span>【免费挡】本地轻量递纸条模式</span>
       <span class="tag" id="tagFree">当前启用</span>
     </div>
-    <div class="mode-desc">开源免费 · 免配公网隧道 · 自动打包指定小文件喂入网页并抓代码块代写跑测（默认零外网连接）</div>
+    <div class="mode-desc">开源免费 · 免配公网隧道 · 自动打包指定小文件喂入网页并抓代码块代写跑测 / 只读秒审（零外网连接）</div>
   </div>
 
   <div class="mode-box" id="modeDsy">

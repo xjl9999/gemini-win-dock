@@ -55,6 +55,7 @@ export async function startFullDaemon({
       if (route === 'followup') return supervisor.followup(body);
       if (route === 'promote') return supervisor.promote(body);
       if (route === 'discard') return supervisor.discard(body);
+      if (route === 'prune') return supervisor.prune(body);
       if (route === 'mode') return supervisor.setMode(body);
       if (route === 'resume-pool') return supervisor.resumePool();
       if (route === 'mcp-activity') return supervisor.recordMcpActivity(body);
@@ -216,7 +217,7 @@ async function runCli() {
     return;
   }
 
-  if (['dispatch', 'status', 'promote', 'discard', 'resume-pool'].includes(cmd)) {
+  if (['dispatch', 'status', 'promote', 'discard', 'prune', 'resume-pool'].includes(cmd)) {
     const { token } = await ensureDaemonRunning({ port, stateDir });
     const body = cmd === 'dispatch'
       ? {
@@ -225,13 +226,19 @@ async function runCli() {
           files: flags.files ? String(flags.files).split(',').map(s => s.trim()).filter(Boolean) : [],
           verify_cmd: flags['verify-cmd'] || '',
           mode: flags.mode,
+          read_only: Boolean(flags['read-only']),
           wait_sec: Number(flags.wait || 0),
         }
-      : {
-          task_id: flags['task-id'] || flags.id,
-          wait_sec: Number(flags.wait || 0),
-          all: Boolean(flags.all || !flags['task-id']),
-        };
+      : cmd === 'prune'
+        ? {
+            dir: flags.dir || null,
+            max_age_hours: flags['max-age-hours'] !== undefined ? Number(flags['max-age-hours']) : 24,
+          }
+        : {
+            task_id: flags['task-id'] || flags.id,
+            wait_sec: Number(flags.wait || 0),
+            all: Boolean(flags.all || !flags['task-id']),
+          };
     const r = await callLocalHubHttp({ port, token, method: 'POST', path: `/api/${cmd}`, body });
     console.log(JSON.stringify(r.data, null, 2));
     if (r.data?.ok === false) process.exitCode = 1;
@@ -239,17 +246,18 @@ async function runCli() {
   }
 
   console.log([
-    'GeminiDock-Win v1.0.0 — 由【动手鸭】团队开源的 Windows 纯后台 Gemini 编程副手',
+    'GeminiDock-Win v1.1.0 — 由【动手鸭】团队开源的 Windows 纯后台 Gemini 编程副手',
     '',
     'Commands:',
     '  gemini-win-dock daemon                            启动本机 127.0.0.1 守护中枢',
     '  gemini-win-dock mcp                               以 stdio MCP 模式供 Antigravity / Claude Code / Cursor / Codex 挂载',
     '  gemini-win-dock doctor                            一键检查本机环境、插件连通状态与当前挡位',
     '  gemini-win-dock setup-agent --agent <name>        自动写入客户端配置 (antigravity | claude | cursor | codex)',
-    '  gemini-win-dock dispatch --dir <path> --brief ... 命令行派发后台隔离草稿任务',
+    '  gemini-win-dock dispatch --dir <path> --brief ... 命令行派发后台草稿任务（加 --read-only 开启零草稿秒审模式）',
     '  gemini-win-dock status [--task-id <id>]           查询任务进度与本周省额度统计',
     '  gemini-win-dock promote --task-id <id>            将跑通测试的草稿无损合并回主分支',
     '  gemini-win-dock discard --task-id <id>            一键丢弃草稿工作区（主仓零污染）',
+    '  gemini-win-dock prune [--max-age-hours 24]        清理超期遗留的临时草稿目录与分支',
   ].join('\n'));
 }
 

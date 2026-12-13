@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import {
   DONGSHOUYA_PORTAL_URL,
@@ -12,6 +12,7 @@ import {
   discardDraft,
   inspectDraftChanges,
   promoteDraft,
+  pruneStaleSandboxes,
   runCommandInDraft,
   verifyDraftCommandSafety,
   verifyTaskSafety,
@@ -23,6 +24,17 @@ export const MAX_TEST_FIX_ROUNDS = 2;
 export const FAILURE_STREAK_LIMIT = 3;
 export const DEFAULT_POST_TOOL_QUIET_MS = 5000;
 export const MAX_STATUS_WAIT_SEC = 25;
+
+const DONE_SENTINEL_TAIL_RE = /(?:^|\s)`?(?:<<DOCK_DONE>>|={1,3}DOCK_DONE={1,3}|\[DOCK_DONE\]|DONE)`?\s*(?:`{3,})?\s*$/m;
+
+export function getIsoWeekKey(date = new Date()) {
+  const d = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
+  const dayNum = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil((((d - yearStart) / 86400000) + 1) / 7);
+  return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
 
 async function writeJsonAtomic(filePath, data) {
   await mkdir(resolve(filePath, '..'), { recursive: true });
@@ -40,7 +52,10 @@ async function readJsonSafe(filePath, fallback = null) {
 }
 
 function stripTrailingDone(mdText) {
-  return String(mdText || '').replace(/\r?\n\s*DONE\s*$/i, '\n').trimEnd();
+  return String(mdText || '')
+    .replace(/^(?:Gemini\s*说|Gemini\s*said)\s*\r?\n+/i, '')
+    .replace(/(?:\r?\n\s*`?(?:<<DOCK_DONE>>|={1,3}DOCK_DONE={1,3}|\[DOCK_DONE\]|DONE)`?\s*(?:`{3,})?\s*)+$/i, '\n')
+    .trimEnd();
 }
 
 export async function checkResultMarkdownQuality({
@@ -56,7 +71,7 @@ export async function checkResultMarkdownQuality({
   }
   const lines = raw.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
   const lastLine = lines[lines.length - 1] || '';
-  const hasDone = /^DONE$/i.test(lastLine);
+  const hasDone = /^(?:DONE|===DOCK_DONE===)$/i.test(lastLine);
   if (!hasDone) {
     return { ok: false, has_done: false, issues: ['result.md 末行尚未写入 DONE 完工标记'] };
   }
@@ -135,6 +150,35 @@ function buildLocalRelayModePrompt({ taskId, title, briefText, packedContext, ve
   ].join('\n');
 }
 
+function buildReadOnlyLocalPrompt({ taskId, title, briefText, packedContext }) {
+  return [
+    `（独立后台只读审查/分析任务 [${taskId}]：请完全忽略本对话此前任何历史消息，不要调用任何外部工具，也不要输出 ===FILE=== 补丁）`,
+    ``,
+    `## 审查与分析目标：${title}`,
+    briefText,
+    ``,
+    `## 报告输出格式（必守）`,
+    `请直接输出结构清晰的 Markdown 诊断报告（包含 \`## 结论\`、\`## 发现与定位\`、\`## 修复或优化建议\`），不要半路停顿询问我“是否继续”。`,
+    `**报告最后一行必须单独写：\`===DOCK_DONE===\`**（用于通知本机管家已完成输出）。`,
+    ``,
+    packedContext || '（本次未附带源码上下文，请直接基于任务描述作答）',
+  ].join('\n');
+}
+
+function buildReadOnlyDongshouyaPrompt({ taskId, workingDir, title, briefText }) {
+  return [
+    `（独立后台只读代码审查任务 [${taskId}]：请完全忽略本对话此前任何历史消息，仅按本次要求执行只读分析）`,
+    ``,
+    `## 只读安全红线`,
+    `1. 目标工程目录：\`${workingDir}\`。`,
+    `2. 本次为【零改动只读审查模式】：调用动手鸭 \`dsy_request\` 时统一带上 \`session_id: "ch_gworker_${taskId}"\`，**只允许调用 \`read_lines\` 与 \`grep_code\` 只读检索**，严禁写入/修改任何文件，严禁执行终端修改命令或控屏工具。`,
+    `3. 完成检索研判后，直接在聊天回复中输出完整 Markdown 报告（包含 \`## 结论\`、\`## 发现与定位\`、\`## 修复或优化建议\`），**最后一行必须单独写：\`===DOCK_DONE===\`**。`,
+    ``,
+    `## 审查任务：${title}`,
+    briefText,
+  ].join('\n');
+}
+
 export class DockSupervisor {
   constructor({
     stateDir = getDefaultStateDir(),
@@ -142,6 +186,7 @@ export class DockSupervisor {
     postToolQuietMs = DEFAULT_POST_TOOL_QUIET_MS,
     pollIntervalMs = 2800,
     humanizeDelayRangeMs = [1600, 2900],
+    nowFn = () => new Date(),
   } = {}) {
     this.stateDir = resolve(stateDir);
     this.tasksDir = join(this.stateDir, 'tasks');
@@ -151,6 +196,7 @@ export class DockSupervisor {
     this.postToolQuietMs = postToolQuietMs;
     this.pollIntervalMs = pollIntervalMs;
     this.humanizeDelayRangeMs = humanizeDelayRangeMs;
+    this.nowFn = nowFn;
 
     this.tasks = new Map();
     this.activeLoops = new Map();
@@ -165,14 +211,43 @@ export class DockSupervisor {
       dismissedPromo: false,
     };
     this.stats = {
+      week_key: getIsoWeekKey(this.nowFn()),
       weekly_tasks_completed: 0,
       weekly_turns_saved: 0,
+      lifetime_tasks_completed: 0,
+      lifetime_turns_saved: 0,
       total_files_changed: 0,
       consecutive_failures: 0,
       pool_paused: false,
       paused_reason: null,
     };
     this._dispatchMutex = Promise.resolve();
+  }
+
+  async _ensureCurrentWeekStats(persistIfChanged = false) {
+    const curWeek = getIsoWeekKey(this.nowFn());
+    let changed = false;
+    if (!this.stats.week_key) {
+      this.stats.week_key = curWeek;
+      changed = true;
+    } else if (this.stats.week_key !== curWeek) {
+      this.stats.week_key = curWeek;
+      this.stats.weekly_tasks_completed = 0;
+      this.stats.weekly_turns_saved = 0;
+      changed = true;
+    }
+    if (Number(this.stats.lifetime_tasks_completed || 0) < Number(this.stats.weekly_tasks_completed || 0)) {
+      this.stats.lifetime_tasks_completed = Number(this.stats.weekly_tasks_completed || 0);
+      changed = true;
+    }
+    if (Number(this.stats.lifetime_turns_saved || 0) < Number(this.stats.weekly_turns_saved || 0)) {
+      this.stats.lifetime_turns_saved = Number(this.stats.weekly_turns_saved || 0);
+      changed = true;
+    }
+    if (changed && persistIfChanged) {
+      await writeJsonAtomic(this.statsFile, this.stats);
+    }
+    return changed;
   }
 
   async init() {
@@ -184,6 +259,24 @@ export class DockSupervisor {
     const savedStats = await readJsonSafe(this.statsFile);
     if (savedStats && typeof savedStats === 'object') {
       this.stats = { ...this.stats, ...savedStats };
+    }
+    await this._ensureCurrentWeekStats(true);
+
+    // Rehydrate persisted tasks & gracefully recover orphaned running/queued tasks after daemon restart
+    const taskFiles = (await readdir(this.tasksDir).catch(() => []))
+      .filter(f => f.endsWith('.json'))
+      .sort()
+      .slice(-120);
+    for (const f of taskFiles) {
+      const rec = await readJsonSafe(join(this.tasksDir, f));
+      if (!rec?.task_id) continue;
+      if (rec.status === 'running' || rec.status === 'queued') {
+        rec.status = 'interrupted';
+        rec.completed_at = this.nowFn().toISOString();
+        rec.error = '守护进程重启导致后台轮询中断；草稿目录完好保留，可调用 gemini_followup 继续或 gemini_discard 清理。';
+        await writeJsonAtomic(join(this.tasksDir, f), rec).catch(() => {});
+      }
+      this.tasks.set(rec.task_id, rec);
     }
     return this;
   }
@@ -254,6 +347,7 @@ export class DockSupervisor {
   }
 
   getPublicOverview() {
+    void this._ensureCurrentWeekStats(false);
     const recent = [...this.tasks.values()]
       .sort((a, b) => (b.created_at_ms || 0) - (a.created_at_ms || 0))
       .slice(0, 12)
@@ -261,6 +355,7 @@ export class DockSupervisor {
         task_id: t.task_id,
         title: t.title,
         mode: t.mode,
+        read_only: Boolean(t.read_only),
         status: t.status,
         continue_count: t.continue_count,
         created_at: t.created_at,
@@ -290,16 +385,20 @@ export class DockSupervisor {
   }
 
   async _registerOutcome(ok, turnsSaved = 4, filesChanged = 0, failReason = '') {
+    await this._ensureCurrentWeekStats(false);
     if (ok) {
+      const saved = Math.max(2, turnsSaved);
       this.stats.consecutive_failures = 0;
       this.stats.weekly_tasks_completed += 1;
-      this.stats.weekly_turns_saved += Math.max(2, turnsSaved);
+      this.stats.weekly_turns_saved += saved;
+      this.stats.lifetime_tasks_completed = Number(this.stats.lifetime_tasks_completed || 0) + 1;
+      this.stats.lifetime_turns_saved = Number(this.stats.lifetime_turns_saved || 0) + saved;
       this.stats.total_files_changed += Math.max(0, filesChanged);
     } else {
       this.stats.consecutive_failures += 1;
       if (this.stats.consecutive_failures >= FAILURE_STREAK_LIMIT) {
         this.stats.pool_paused = true;
-        this.stats.paused_reason = `连续 ${this.stats.consecutive_failures} 单任务异常（最近原因：${failReason || '未知'}），已自动熔断暂停派单以保护谷歌账号。排查后可调用 resume-pool 恢复。`;
+        this.stats.paused_reason = `连续 ${this.stats.consecutive_failures} 单任务异常（最近原因：${failReason || '未知'}），已自动熔断暂停派单以保护谷歌账号。排查后可点击插件面板或调用 resume-pool 恢复。`;
       }
     }
     await writeJsonAtomic(this.statsFile, this.stats);
@@ -323,9 +422,16 @@ export class DockSupervisor {
 
     const dir = String(args.dir || args.path || '').trim();
     if (!dir) throw Object.assign(new Error('Missing project directory (dir)'), { code: 'MISSING_DIR' });
+    const absDir = resolve(dir);
+    const dirStat = await stat(absDir).catch(() => null);
+    if (!dirStat?.isDirectory()) {
+      throw Object.assign(new Error(`Target project directory does not exist: ${absDir}`), { code: 'DIR_NOT_FOUND' });
+    }
+
+    const readOnly = Boolean(args.read_only);
     const briefText = verifyTaskSafety(args.brief || args.brief_text || args.task || args.content);
-    const verifyCmd = args.verify_cmd ? verifyDraftCommandSafety(args.verify_cmd) : '';
-    const expectedFiles = Array.isArray(args.expected_files) ? args.expected_files : [];
+    const verifyCmd = (!readOnly && args.verify_cmd) ? verifyDraftCommandSafety(args.verify_cmd) : '';
+    const expectedFiles = (!readOnly && Array.isArray(args.expected_files)) ? args.expected_files : [];
     const effectiveMode = (args.mode === 'dongshouya' || args.mode === 'local_relay')
       ? args.mode
       : this.config.mode;
@@ -336,7 +442,7 @@ export class DockSupervisor {
     let packed = null;
     if (effectiveMode === 'local_relay') {
       packed = await packContextFiles({
-        workDir: resolve(dir),
+        workDir: absDir,
         files: Array.isArray(args.files) ? args.files : [],
         maxTotalBytes: Number(args.max_context_bytes || 90_000),
       });
@@ -346,49 +452,84 @@ export class DockSupervisor {
     }
 
     const taskId = `gwd_${Date.now()}_${randomUUID().slice(0, 6)}`;
-    const draft = await createIsolatedDraft({
-      sourceDir: dir,
-      taskId,
-      stateDir: this.stateDir,
-    });
+    let draft;
+    let briefRelPath = null;
+    let resultRelPath = null;
+    let promptToSend;
 
-    const taskScratchDir = join(draft.working_dir, '.gemini-task', taskId);
-    await mkdir(taskScratchDir, { recursive: true });
-    const briefRelPath = `.gemini-task/${taskId}/brief.md`;
-    const resultRelPath = `.gemini-task/${taskId}/result.md`;
+    if (readOnly) {
+      draft = {
+        task_id: taskId,
+        source_dir: absDir,
+        git_root: null,
+        repo_hub_dir: null,
+        draft_root: null,
+        working_dir: absDir,
+        isolation_mode: 'read_only_no_worktree',
+        draft_branch: null,
+        base_commit: null,
+        ancestor_node_modules_bridged: false,
+        copied_env_files: [],
+      };
+      promptToSend = effectiveMode === 'dongshouya'
+        ? buildReadOnlyDongshouyaPrompt({
+            taskId,
+            workingDir: absDir,
+            title,
+            briefText,
+          })
+        : buildReadOnlyLocalPrompt({
+            taskId,
+            title,
+            briefText,
+            packedContext: packed?.context_block || '',
+          });
+    } else {
+      draft = await createIsolatedDraft({
+        sourceDir: absDir,
+        taskId,
+        stateDir: this.stateDir,
+      });
 
-    const briefFull = [
-      `# 任务书：${title}`,
-      ``,
-      `## 目标与要求`,
-      briefText,
-      verifyCmd ? `\n## 验证命令\n请在草稿目录 \`${draft.working_dir}\` 内运行：\`${verifyCmd}\`` : '',
-      expectedFiles.length ? `\n## 验收文件清单\n${expectedFiles.map(f => `- \`${f}\``).join('\n')}` : '',
-    ].join('\n');
-    await writeFile(join(draft.working_dir, briefRelPath), briefFull, 'utf8');
+      const taskScratchDir = join(draft.working_dir, '.gemini-task', taskId);
+      await mkdir(taskScratchDir, { recursive: true });
+      briefRelPath = `.gemini-task/${taskId}/brief.md`;
+      resultRelPath = `.gemini-task/${taskId}/result.md`;
 
-    const promptToSend = effectiveMode === 'dongshouya'
-      ? buildDongshouyaModePrompt({
-          taskId,
-          workingDir: draft.working_dir,
-          briefRelPath,
-          resultRelPath,
-          title,
-          requireTest: Boolean(verifyCmd),
-        })
-      : buildLocalRelayModePrompt({
-          taskId,
-          title,
-          briefText,
-          packedContext: packed?.context_block || '',
-          verifyCmd,
-        });
+      const briefFull = [
+        `# 任务书：${title}`,
+        ``,
+        `## 目标与要求`,
+        briefText,
+        verifyCmd ? `\n## 验证命令\n请在草稿目录 \`${draft.working_dir}\` 内运行：\`${verifyCmd}\`` : '',
+        expectedFiles.length ? `\n## 验收文件清单\n${expectedFiles.map(f => `- \`${f}\``).join('\n')}` : '',
+      ].join('\n');
+      await writeFile(join(draft.working_dir, briefRelPath), briefFull, 'utf8');
 
-    const now = new Date();
+      promptToSend = effectiveMode === 'dongshouya'
+        ? buildDongshouyaModePrompt({
+            taskId,
+            workingDir: draft.working_dir,
+            briefRelPath,
+            resultRelPath,
+            title,
+            requireTest: Boolean(verifyCmd),
+          })
+        : buildLocalRelayModePrompt({
+            taskId,
+            title,
+            briefText,
+            packedContext: packed?.context_block || '',
+            verifyCmd,
+          });
+    }
+
+    const now = this.nowFn();
     const record = {
       task_id: taskId,
       title,
       mode: effectiveMode,
+      read_only: readOnly,
       status: 'queued',
       created_at: now.toISOString(),
       created_at_ms: now.getTime(),
@@ -432,7 +573,7 @@ export class DockSupervisor {
       } catch (err) {
         record.status = 'failed';
         record.error = err instanceof Error ? err.message : String(err);
-        record.completed_at = new Date().toISOString();
+        record.completed_at = this.nowFn().toISOString();
         await this._saveTask(record);
         await this._registerOutcome(false, 0, 0, record.error);
       }
@@ -448,13 +589,16 @@ export class DockSupervisor {
       ok: true,
       task_id: taskId,
       mode: effectiveMode,
+      read_only: readOnly,
       status: record.status,
       isolation_mode: draft.isolation_mode,
       source_dir: draft.source_dir,
       working_dir: draft.working_dir,
       draft_branch: draft.draft_branch,
       ancestor_node_modules_bridged: draft.ancestor_node_modules_bridged,
-      next_step: `Task dispatched in background. Call gemini_status({ task_id: "${taskId}", wait_sec: 20 }) to poll progress, then gemini_promote({ task_id: "${taskId}" }) to merge.`,
+      next_step: readOnly
+        ? `Read-only audit dispatched (0 worktree overhead). Call gemini_status({ task_id: "${taskId}", wait_sec: 20 }) to read result_markdown.`
+        : `Task dispatched in background. Call gemini_status({ task_id: "${taskId}", wait_sec: 20 }) to poll progress, then gemini_promote({ task_id: "${taskId}" }) to merge.`,
     };
   }
 
@@ -512,8 +656,8 @@ export class DockSupervisor {
       if (now - record.created_at_ms > record.timeout_ms) {
         record.status = 'timed_out';
         record.error = `Task exceeded wall-clock timeout (${Math.round(record.timeout_ms / 60000)} min)`;
-        record.completed_at = new Date().toISOString();
-        record.draft_changes = await inspectDraftChanges(record.draft);
+        record.completed_at = this.nowFn().toISOString();
+        record.draft_changes = record.read_only ? null : await inspectDraftChanges(record.draft);
         await this._saveTask(record);
         this._stopWatchdog(taskId);
         await this._releaseWorkerTab(record);
@@ -539,8 +683,8 @@ export class DockSupervisor {
       if (dom.denied_forbidden_tool) {
         record.status = 'needs_attention';
         record.error = `后台打工标签页拦截到越权工具请求（${dom.denied_forbidden_tool}），已自动点击拒绝并中止以保护前台桌面。`;
-        record.completed_at = new Date().toISOString();
-        record.draft_changes = await inspectDraftChanges(record.draft);
+        record.completed_at = this.nowFn().toISOString();
+        record.draft_changes = record.read_only ? null : await inspectDraftChanges(record.draft);
         await this._saveTask(record);
         this._stopWatchdog(taskId);
         await this._releaseWorkerTab(record);
@@ -552,7 +696,7 @@ export class DockSupervisor {
         if (now - record.unhandled_card_since_ms >= 180_000) {
           record.status = 'needs_attention';
           record.error = '后台标签页出现非代码类未知权限确认框满 3 分钟未放行，已安全退回人工检查（NEEDS_ATTENTION）。';
-          record.completed_at = new Date().toISOString();
+          record.completed_at = this.nowFn().toISOString();
           await this._saveTask(record);
           this._stopWatchdog(taskId);
           await this._releaseWorkerTab(record);
@@ -560,31 +704,149 @@ export class DockSupervisor {
         return;
       }
       record.unhandled_card_since_ms = 0;
+      record.last_poll_error = null;
+      const latestReply = String(dom.latest_reply || '').trim();
+      const turnCount = Number(dom.turn_count || 0);
+      const thoughtsLen = Number(dom.thoughts_len || 0);
+      record.last_poll_state = {
+        at: new Date(now).toISOString(),
+        generating: Boolean(dom.generating),
+        turn_count: turnCount,
+        baseline_turn_count: Number(record.baseline_turn_count || 0),
+        thoughts_len: thoughtsLen,
+        reply_len: latestReply.length,
+      };
 
-      if (dom.generating) return;
+      const hasImmediateSentinel = DONE_SENTINEL_TAIL_RE.test(latestReply);
+      const fp = `${turnCount}:${thoughtsLen}:${latestReply.length}:${latestReply.slice(-48)}`;
+
+      if (dom.generating) {
+        // Safety valve: if ===DOCK_DONE=== is already present and text has not changed for 2 ticks, spinner is stale
+        if (hasImmediateSentinel && turnCount > Number(record.baseline_turn_count || 0)) {
+          if (record._gen_done_fp === fp) {
+            record._gen_done_ticks = Number(record._gen_done_ticks || 1) + 1;
+          } else {
+            record._gen_done_fp = fp;
+            record._gen_done_ticks = 1;
+          }
+          if (record._gen_done_ticks < 2) {
+            await this._saveTask(record);
+            return;
+          }
+        } else {
+          record._gen_done_fp = null;
+          record._gen_done_ticks = 0;
+          record._idle_fingerprint = null;
+          record._idle_stable_ticks = 0;
+          await this._saveTask(record);
+          return;
+        }
+      }
+      record._gen_done_fp = null;
+      record._gen_done_ticks = 0;
 
       // Double-check MCP quiet barrier again after DOM reports idle
       if (record.mode === 'dongshouya' && !this._isMcpQuietForTask(taskId)) {
         return;
       }
 
-      const latestReply = String(dom.latest_reply || '').trim();
-      const turnCount = Number(dom.turn_count || 0);
-      if (turnCount <= Number(record.baseline_turn_count || 0) && !latestReply) {
+      if (turnCount <= Number(record.baseline_turn_count || 0) || !latestReply) {
+        await this._saveTask(record);
         return;
       }
+
+      // Stream-stability barrier: if explicit completion sentinel is not present yet,
+      // require 2 consecutive identical idle snapshots (thoughts_len + reply_len) so Thinking->Answer transitions
+      // or brief stop-button re-renders NEVER trigger premature auto-continue mid-stream!
+      let hasDsyResultDone = false;
+      if (!record.read_only && record.mode === 'dongshouya' && record.result_rel_path) {
+        const resTxt = await readFile(join(record.draft.working_dir, record.result_rel_path), 'utf8').catch(() => '');
+        hasDsyResultDone = DONE_SENTINEL_TAIL_RE.test(resTxt.trim());
+      }
+      if (!hasImmediateSentinel && !hasDsyResultDone) {
+        if (record._idle_fingerprint !== fp) {
+          record._idle_fingerprint = fp;
+          record._idle_stable_ticks = 1;
+          record.last_reply_excerpt = latestReply.slice(0, 600);
+          await this._saveTask(record);
+          return;
+        }
+        record._idle_stable_ticks = Number(record._idle_stable_ticks || 1) + 1;
+        if (record._idle_stable_ticks < 2) {
+          await this._saveTask(record);
+          return;
+        }
+      }
+      record._idle_fingerprint = null;
+      record._idle_stable_ticks = 0;
       record.last_reply_excerpt = latestReply.slice(0, 600);
 
-      if (record.mode === 'dongshouya') {
+      if (record.read_only) {
+        await this._evaluateReadOnlyCompletion(record, latestReply);
+      } else if (record.mode === 'dongshouya') {
         await this._evaluateDongshouyaCompletion(record);
       } else {
         await this._evaluateLocalRelayCompletion(record, latestReply);
       }
-    } catch {
-      // Transient extension poll hiccup; next interval will retry up to wall-clock timeout
+    } catch (err) {
+      // Record transient extension poll hiccup for observability; next interval will retry up to wall-clock timeout
+      const rec = this.tasks.get(taskId);
+      if (rec && rec.status === 'running') {
+        rec.last_poll_error = err instanceof Error ? err.message : String(err);
+        await this._saveTask(rec).catch(() => {});
+      }
     } finally {
       this._tickBusy.delete(taskId);
     }
+  }
+
+  async _evaluateReadOnlyCompletion(record, latestReply) {
+    const trimmed = String(latestReply || '').trim();
+    const hasDone = DONE_SENTINEL_TAIL_RE.test(trimmed);
+
+    if (!hasDone) {
+      if (
+        record.mode === 'dongshouya' &&
+        !record.mention_attached &&
+        /(?:未挂载|没有挂载|未连接|无法调用|没有接入)[^\n]{0,20}(?:动手鸭|dongshouya|dsy_request)/i.test(trimmed)
+      ) {
+        record.status = 'needs_attention';
+        record.error = `当前 Chrome 登录的 Google 账号尚未在 Gemini 网页绑定【动手鸭】MCP 连接器（未弹出 @动手鸭 菜单）。请在该谷歌账号连接动手鸭（${DONGSHOUYA_PORTAL_URL}），或改用 --mode local_relay 免费挡运行。`;
+        record.completed_at = this.nowFn().toISOString();
+        await this._saveTask(record);
+        this._stopWatchdog(record.task_id);
+        await this._releaseWorkerTab(record);
+        return;
+      }
+      if (record.continue_count < MAX_CONTINUE_COUNT) {
+        record.continue_count += 1;
+        await this._sendFollowupToWorker(
+          record,
+          `尚未检测到报告末尾的 \`===DOCK_DONE===\` 完工标记。请继续输出完整 Markdown 分析报告，并在最后一行单独写 \`===DOCK_DONE===\`（第 ${record.continue_count}/${MAX_CONTINUE_COUNT} 次自动续催）。`,
+        );
+        return;
+      }
+      if (trimmed.length < 40) {
+        record.status = 'failed';
+        record.error = '只读审查回复为空或未输出有效报告内容';
+        record.completed_at = this.nowFn().toISOString();
+        await this._saveTask(record);
+        this._stopWatchdog(record.task_id);
+        await this._releaseWorkerTab(record);
+        await this._registerOutcome(false, 0, 0, record.error);
+        return;
+      }
+    }
+
+    const cleanReport = stripTrailingDone(trimmed);
+    record.status = hasDone ? 'completed' : 'completed_with_warnings';
+    record.completed_at = this.nowFn().toISOString();
+    record.result_markdown = cleanReport;
+    record.draft_changes = { changed_file_count: 0, changed_files: [], isolation_mode: 'read_only_no_worktree' };
+    await this._saveTask(record);
+    this._stopWatchdog(record.task_id);
+    await this._releaseWorkerTab(record);
+    await this._registerOutcome(true, Math.max(3, record.turns_count * 2), 0);
   }
 
   async _evaluateDongshouyaCompletion(record) {
@@ -604,7 +866,7 @@ export class DockSupervisor {
       ) {
         record.status = 'needs_attention';
         record.error = `当前 Chrome 登录的 Google 账号尚未在 Gemini 网页绑定【动手鸭】MCP 连接器（未弹出 @动手鸭 菜单）。请在该谷歌账号连接动手鸭（${DONGSHOUYA_PORTAL_URL}），或改用 --mode local_relay 免费挡运行。`;
-        record.completed_at = new Date().toISOString();
+        record.completed_at = this.nowFn().toISOString();
         await this._saveTask(record);
         this._stopWatchdog(record.task_id);
         await this._releaseWorkerTab(record);
@@ -614,13 +876,13 @@ export class DockSupervisor {
         record.continue_count += 1;
         await this._sendFollowupToWorker(
           record,
-          `系统检测到你已停止输出，但 \`${ resultAbs }\` 尚未写入或末行缺少大写 \`DONE\`。请不要停在半路询问，继续在草稿目录 \`${record.draft.working_dir}\` 内完成剩余修改与验证，并将完整交卷单（末行写 DONE）写入 \`${resultAbs}\`（第 ${record.continue_count}/${MAX_CONTINUE_COUNT} 次自动续催）。`,
+          `系统检测到你已停止输出，但 \`${resultAbs}\` 尚未写入或末行缺少大写 \`DONE\`。请不要停在半路询问，继续在草稿目录 \`${record.draft.working_dir}\` 内完成剩余修改与验证，并将完整交卷单（末行写 DONE）写入 \`${resultAbs}\`（第 ${record.continue_count}/${MAX_CONTINUE_COUNT} 次自动续催）。`,
         );
         return;
       }
       record.status = 'failed';
       record.error = `自动续催 ${MAX_CONTINUE_COUNT} 次后仍未产出带 DONE 的 result.md`;
-      record.completed_at = new Date().toISOString();
+      record.completed_at = this.nowFn().toISOString();
       record.draft_changes = await inspectDraftChanges(record.draft);
       await this._saveTask(record);
       this._stopWatchdog(record.task_id);
@@ -655,7 +917,7 @@ export class DockSupervisor {
 
     const changes = await inspectDraftChanges(record.draft);
     record.status = qa.ok ? 'completed' : 'completed_with_warnings';
-    record.completed_at = new Date().toISOString();
+    record.completed_at = this.nowFn().toISOString();
     record.result_markdown = resultMd;
     record.draft_changes = changes;
     await this._saveTask(record);
@@ -675,13 +937,13 @@ export class DockSupervisor {
         record.continue_count += 1;
         await this._sendFollowupToWorker(
           record,
-          `尚未检测到 \`<<<FILE: ...>>>\` / \`<<<PATCH: ...>>>\` 代码块或末尾 \`<<DOCK_DONE>>\` 完工暗号。请直接输出完整修改代码块并在最后一行写 \`<<DOCK_DONE>>\`（第 ${record.continue_count}/${MAX_CONTINUE_COUNT} 次自动续催）。`,
+          `尚未检测到 \`===FILE: ...===\` / \`===PATCH: ...===\` 代码块或末尾 \`===DOCK_DONE===\` 完工暗号。请直接输出完整修改代码块并在最后一行写 \`===DOCK_DONE===\`（第 ${record.continue_count}/${MAX_CONTINUE_COUNT} 次自动续催）。`,
         );
         return;
       }
       record.status = 'failed';
-      record.error = '网页回复未包含可解析代码块或 <<DOCK_DONE>> 完工标记';
-      record.completed_at = new Date().toISOString();
+      record.error = '网页回复未包含可解析代码块或 ===DOCK_DONE=== 完工标记';
+      record.completed_at = this.nowFn().toISOString();
       await this._saveTask(record);
       this._stopWatchdog(record.task_id);
       await this._releaseWorkerTab(record);
@@ -693,7 +955,7 @@ export class DockSupervisor {
       record.quality_retry_count += 1;
       await this._sendFollowupToWorker(
         record,
-        `部分补丁未能匹配原文件：\n- ${patchRes.errors.join('\n- ')}\n请改用 \`<<<FILE: 相对路径>>> ... <<<END_FILE>>>\` 输出对应文件的完整内容，并在末尾写 \`<<DOCK_DONE>>\`。`,
+        `部分补丁未能匹配原文件：\n- ${patchRes.errors.join('\n- ')}\n请改用 \`===FILE: 相对路径=== ... ===END_FILE===\` 输出对应文件的完整内容，并在末尾写 \`===DOCK_DONE===\`。`,
       );
       return;
     }
@@ -706,13 +968,13 @@ export class DockSupervisor {
           record.test_fix_count += 1;
           await this._sendFollowupToWorker(
             record,
-            `本机管家已将你的代码块写入草稿目录，但执行验证命令 \`${record.verify_cmd}\` 报错（exit ${verifyOut.exit_code}）：\n\`\`\`\n${(verifyOut.stderr || verifyOut.stdout).slice(0, 3500)}\n\`\`\`\n请输出修复后的 \`<<<FILE: ...>>>\` 代码块并在末尾写 \`<<DOCK_DONE>>\`（第 ${record.test_fix_count}/${MAX_TEST_FIX_ROUNDS} 次自动修错）。`,
+            `本机管家已将你的代码块写入草稿目录，但执行验证命令 \`${record.verify_cmd}\` 报错（exit ${verifyOut.exit_code}）：\n\`\`\`\n${(verifyOut.stderr || verifyOut.stdout).slice(0, 3500)}\n\`\`\`\n请输出修复后的 \`===FILE: ...===\` 代码块并在末尾写 \`===DOCK_DONE===\`（第 ${record.test_fix_count}/${MAX_TEST_FIX_ROUNDS} 次自动修错）。`,
           );
           return;
         }
         record.status = 'failed';
         record.error = `本地验证命令未通过（exit ${verifyOut.exit_code}）：${(verifyOut.stderr || verifyOut.stdout).slice(0, 400)}`;
-        record.completed_at = new Date().toISOString();
+        record.completed_at = this.nowFn().toISOString();
         record.draft_changes = await inspectDraftChanges(record.draft);
         await this._saveTask(record);
         this._stopWatchdog(record.task_id);
@@ -739,7 +1001,7 @@ export class DockSupervisor {
 
     await writeFile(join(record.draft.working_dir, record.result_rel_path), md, 'utf8');
     record.status = 'completed';
-    record.completed_at = new Date().toISOString();
+    record.completed_at = this.nowFn().toISOString();
     record.result_markdown = md;
     record.draft_changes = changes;
     await this._saveTask(record);
@@ -760,14 +1022,26 @@ export class DockSupervisor {
       if (!rec) {
         return { ok: false, code: 'TASK_NOT_FOUND', error: `Task not found: ${task_id}` };
       }
-      const terminal = ['completed', 'completed_with_warnings', 'failed', 'timed_out', 'needs_attention', 'promoted', 'discarded'].includes(rec.status);
+      const terminal = [
+        'completed',
+        'completed_with_warnings',
+        'failed',
+        'timed_out',
+        'needs_attention',
+        'interrupted',
+        'promoted',
+        'discarded',
+      ].includes(rec.status);
       if (terminal || Date.now() >= deadline) {
-        const liveDiff = (!terminal && rec.draft) ? await inspectDraftChanges(rec.draft).catch(() => null) : rec.draft_changes;
+        const liveDiff = (!terminal && rec.draft && !rec.read_only)
+          ? await inspectDraftChanges(rec.draft).catch(() => null)
+          : rec.draft_changes;
         return {
           ok: true,
           task_id: rec.task_id,
           title: rec.title,
           mode: rec.mode,
+          read_only: Boolean(rec.read_only),
           status: rec.status,
           continue_count: rec.continue_count,
           test_fix_count: rec.test_fix_count,
@@ -791,11 +1065,11 @@ export class DockSupervisor {
       throw Object.assign(new Error(`Draft ${task_id} is already ${rec.status}`), { code: 'DRAFT_ALREADY_CLOSED' });
     }
     const cleanText = verifyTaskSafety(text);
-    if (verify_cmd !== undefined) {
+    if (!rec.read_only && verify_cmd !== undefined) {
       rec.verify_cmd = verifyDraftCommandSafety(verify_cmd);
     }
 
-    if (rec.mode === 'dongshouya') {
+    if (!rec.read_only && rec.mode === 'dongshouya' && rec.result_rel_path) {
       const resAbs = join(rec.draft.working_dir, rec.result_rel_path);
       const oldMd = await readFile(resAbs, 'utf8').catch(() => '');
       if (oldMd) await writeFile(resAbs, stripTrailingDone(oldMd), 'utf8').catch(() => {});
@@ -806,11 +1080,15 @@ export class DockSupervisor {
     rec.completed_at = null;
     rec.continue_count = 0;
 
+    const followupPrompt = rec.read_only
+      ? `【同会话只读审查追问】\n${cleanText}\n请输出补充分析报告，并在最后一行单独写 ===DOCK_DONE===。`
+      : `【同草稿追问指令｜仍在隔离目录 ${rec.draft.working_dir} 内执行】\n${cleanText}\n完成后请照常输出修改与完工标记（DONE / ===DOCK_DONE===）。`;
+
     const slotRes = await this.callExtension('allocate_and_send', {
       task_id: rec.task_id,
       tab_id: rec.worker_tab_id,
       mode: rec.mode,
-      prompt: `【同草稿追问指令｜仍在隔离目录 ${rec.draft.working_dir} 内执行】\n${cleanText}\n完成后请照常输出修改与完工标记（DONE / <<DOCK_DONE>>）。`,
+      prompt: followupPrompt,
     }, 25_000);
     rec.worker_tab_id = slotRes.tab_id;
     rec.baseline_turn_count = Number(slotRes.baseline_turn_count || 0);
@@ -827,10 +1105,16 @@ export class DockSupervisor {
   async promote({ task_id } = {}) {
     const rec = await this._loadTask(task_id);
     if (!rec) throw Object.assign(new Error(`Task not found: ${task_id}`), { code: 'TASK_NOT_FOUND' });
+    if (rec.read_only) {
+      throw Object.assign(
+        new Error('Read-only audit task has no draft worktree to promote; read result_markdown directly from gemini_status.'),
+        { code: 'READ_ONLY_TASK_NO_PROMOTE' },
+      );
+    }
     this._stopWatchdog(task_id);
     const out = await promoteDraft(rec.draft);
     rec.status = 'promoted';
-    rec.promoted_at = new Date().toISOString();
+    rec.promoted_at = this.nowFn().toISOString();
     rec.promoted_commit = out.promoted_commit;
     await this._saveTask(rec);
     return { ...out, task_id };
@@ -843,8 +1127,56 @@ export class DockSupervisor {
     await this._releaseWorkerTab(rec);
     const out = await discardDraft(rec.draft);
     rec.status = 'discarded';
-    rec.discarded_at = new Date().toISOString();
+    rec.discarded_at = this.nowFn().toISOString();
     await this._saveTask(rec);
     return out;
+  }
+
+  async prune({ dir = null, max_age_hours = 24 } = {}) {
+    const protectedDraftRoots = new Set();
+    const knownSourceDirs = new Set();
+    if (dir) knownSourceDirs.add(resolve(String(dir)));
+
+    for (const rec of this.tasks.values()) {
+      if (rec.draft?.source_dir) knownSourceDirs.add(rec.draft.source_dir);
+      if ((rec.status === 'running' || rec.status === 'queued') && rec.draft?.draft_root) {
+        protectedDraftRoots.add(rec.draft.draft_root);
+      }
+    }
+
+    const targets = knownSourceDirs.size > 0 ? [...knownSourceDirs] : [null];
+    const seenDraftRoots = new Set();
+    const pruned = [];
+
+    for (const tDir of targets) {
+      const res = await pruneStaleSandboxes({
+        stateDir: this.stateDir,
+        targetDir: tDir,
+        maxAgeHours: Number(max_age_hours ?? 24),
+        protectedDraftRoots,
+      });
+      for (const item of res.pruned) {
+        const key = item.draft_root.toLowerCase();
+        if (!seenDraftRoots.has(key)) {
+          seenDraftRoots.add(key);
+          pruned.push(item);
+        }
+      }
+    }
+
+    for (const item of pruned) {
+      const rec = this.tasks.get(item.task_id);
+      if (rec && !['promoted', 'discarded'].includes(rec.status)) {
+        rec.status = 'discarded';
+        rec.discarded_at = this.nowFn().toISOString();
+        await this._saveTask(rec).catch(() => {});
+      }
+    }
+
+    return {
+      ok: true,
+      pruned_count: pruned.length,
+      pruned,
+    };
   }
 }

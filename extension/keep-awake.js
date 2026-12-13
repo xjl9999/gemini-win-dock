@@ -1,7 +1,9 @@
-// MAIN-world anti-throttle guard: active ONLY on dedicated background worker tabs (?dsy_worker=1)
+// MAIN-world anti-throttle guard: active ONLY on dedicated background worker tabs (?dsy_worker=1 / #dsy_worker=1)
 (() => {
   try {
-    const isWorkerUrl = window.location.search.includes('dsy_worker=1');
+    const isWorkerUrl =
+      window.location.search.includes('dsy_worker=1') ||
+      window.location.hash.includes('dsy_worker=1');
     const isWorkerSaved = window.sessionStorage && window.sessionStorage.getItem('__GWD_WORKER__') === '1';
     if (isWorkerUrl && window.sessionStorage) {
       window.sessionStorage.setItem('__GWD_WORKER__', '1');
@@ -35,5 +37,5 @@
         if (isActiveWorker()) e.stopImmediatePropagation();
       }, true);
     }
-  } catch (_) {}
+  } catch {}
 })();

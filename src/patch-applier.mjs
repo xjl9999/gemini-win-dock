@@ -1,5 +1,5 @@
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
-import { dirname, extname, isAbsolute, join, normalize, relative, resolve } from 'node:path';
+import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 
 export const DONGSHOUYA_PORTAL_URL = 'https://dsy-103-146-125-132.nip.io';
 export const UPGRADE_HINT_CN =
@@ -11,15 +11,26 @@ const TEXT_CODE_EXTS = new Set([
   '.toml', '.yaml', '.yml', '.sh', '.ps1', '.sql',
 ]);
 
+const MARKDOWN_EXTS = new Set(['.md', '.mdx', '.markdown']);
+
 const NOISE_DIRS = new Set([
   'node_modules', '.git', '.venv', 'venv', '__pycache__', 'dist', 'build',
-  '.next', 'coverage', '.gemini-task', '.dsy-trash', '_shadow_sandboxes',
+  '.next', 'coverage', '.gemini-task', '.dsy-trash', '_shadow_sandboxes', '_gwd_sandboxes',
 ]);
 
+// Block Windows Win32 reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9) & NTFS ADS colons
+const WIN_RESERVED_BASE_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+
 function isForbiddenTargetRel(relNorm) {
+  if (typeof relNorm !== 'string' || relNorm.includes('\0') || relNorm.includes(':')) return true;
   const low = relNorm.replace(/\\/g, '/').toLowerCase();
-  if (!low || low.startsWith('..') || isAbsolute(low)) return true;
+  if (!low || low.startsWith('..') || low.startsWith('/') || isAbsolute(low)) return true;
   const parts = low.split('/');
+  for (const seg of parts) {
+    if (!seg || seg === '.' || seg === '..') return true;
+    if (seg.endsWith('.') || seg.endsWith(' ')) return true;
+    if (WIN_RESERVED_BASE_RE.test(seg)) return true;
+  }
   if (parts.includes('.git') || parts.includes('node_modules')) return true;
   const base = parts[parts.length - 1];
   if (base === '.env' || (base.startsWith('.env.') && base !== '.env.example')) return true;
@@ -28,13 +39,24 @@ function isForbiddenTargetRel(relNorm) {
 
 export function resolveSafeInsideWorkDir(workDir, candidateRel) {
   const root = resolve(workDir);
-  const cleaned = String(candidateRel || '').trim().replace(/^['"`]+|['"`]+$/g, '');
-  if (!cleaned) return null;
-  const abs = resolve(root, cleaned);
+  const raw = String(candidateRel || '').trim().replace(/^['"`]+|['"`]+$/g, '');
+  if (!raw || raw.includes('\0') || raw.includes(':')) return null;
+  if (isAbsolute(raw) || /^[a-zA-Z]:/.test(raw) || raw.startsWith('\\\\') || raw.startsWith('/')) {
+    return null;
+  }
+  const abs = resolve(root, raw);
   const rel = relative(root, abs);
   if (!rel || rel.startsWith('..') || isAbsolute(rel)) return null;
   if (isForbiddenTargetRel(rel)) return null;
   return { abs, rel: rel.replace(/\\/g, '/') };
+}
+
+function stripAccidentalOuterFence(body, targetRel) {
+  const ext = extname(targetRel).toLowerCase();
+  if (MARKDOWN_EXTS.has(ext)) return body;
+  const trimmed = body.trim();
+  const fenceMatch = /^`{3,}[a-zA-Z0-9_-]*[ \t]*\r?\n([\s\S]*?)\r?\n`{3,}[ \t]*$/.exec(trimmed);
+  return fenceMatch ? fenceMatch[1] : body;
 }
 
 async function collectCandidateSourceFiles(workDir, maxScan = 60) {
@@ -171,30 +193,35 @@ function applyWhitespaceNormalizedReplace(sourceText, searchBlock, replaceBlock)
 export async function extractAndApplyPatches({
   workDir,
   replyText,
+  dryRun = false,
 } = {}) {
   const root = resolve(workDir);
   const text = String(replyText || '');
   const applied = [];
   const errors = [];
 
-  // Format 1: ===FILE: relative/path.ext=== ... ===END_FILE=== (Markdown-safe, 0 angle brackets) OR <<<FILE: ...>>> ... <<<END_FILE>>>
-  const fileRe = /(?:<<<|===)FILE:\s*([^\r\n>]+?)(?:>>>|===)\r?\n([\s\S]*?)\r?\n(?:<<<|===)END_FILE(?:>>>|===)/g;
+  // Format 1: ===FILE: relative/path.ext=== ... ===END_FILE=== (supports empty 0-line files & inner fence stripping)
+  const fileRe = /(?:<<<|===)FILE:\s*([^\r\n>=]+?)(?:>>>|===)[ \t]*\r?\n([\s\S]*?)(?:<<<|===)END_FILE(?:>>>|===)/g;
   let m;
   while ((m = fileRe.exec(text)) !== null) {
     const rawRel = m[1].trim();
-    const body = m[2];
+    const rawBody = m[2].replace(/\r?\n$/, '');
     const safe = resolveSafeInsideWorkDir(root, rawRel);
     if (!safe) {
       errors.push(`Rejected unsafe path: ${rawRel}`);
       continue;
     }
-    await mkdir(dirname(safe.abs), { recursive: true });
-    await writeFile(safe.abs, body.endsWith('\n') ? body : `${body}\n`, 'utf8');
-    applied.push({ path: safe.rel, op: 'write_file', bytes: Buffer.byteLength(body, 'utf8') });
+    const body = stripAccidentalOuterFence(rawBody, safe.rel);
+    const outText = body.length === 0 ? '' : (body.endsWith('\n') ? body : `${body}\n`);
+    if (!dryRun) {
+      await mkdir(dirname(safe.abs), { recursive: true });
+      await writeFile(safe.abs, outText, 'utf8');
+    }
+    applied.push({ path: safe.rel, op: 'write_file', bytes: Buffer.byteLength(outText, 'utf8') });
   }
 
   // Format 2: ===PATCH: relative/path.ext=== (or <<<PATCH: ...>>>)
-  const patchRe = /(?:<<<|===)PATCH:\s*([^\r\n>]+?)(?:>>>|===)\r?\n(?:<<<|===)SEARCH\r?\n([\s\S]*?)\r?\n===\r?\n([\s\S]*?)\r?\n(?:>>>|===)REPLACE\r?\n(?:<<<|===)END_PATCH(?:>>>|===)/g;
+  const patchRe = /(?:<<<|===)PATCH:\s*([^\r\n>=]+?)(?:>>>|===)[ \t]*\r?\n(?:<<<|===)SEARCH[ \t]*\r?\n([\s\S]*?)\r?\n===[ \t]*\r?\n([\s\S]*?)\r?\n(?:>>>|===)REPLACE[ \t]*\r?\n(?:<<<|===)END_PATCH(?:>>>|===)/g;
   while ((m = patchRe.exec(text)) !== null) {
     const rawRel = m[1].trim();
     const searchBlock = m[2];
@@ -207,7 +234,9 @@ export async function extractAndApplyPatches({
     try {
       const existing = await readFile(safe.abs, 'utf8');
       const updated = applyWhitespaceNormalizedReplace(existing, searchBlock, replaceBlock);
-      await writeFile(safe.abs, updated, 'utf8');
+      if (!dryRun) {
+        await writeFile(safe.abs, updated, 'utf8');
+      }
       applied.push({ path: safe.rel, op: 'patch_file', bytes: Buffer.byteLength(updated, 'utf8') });
     } catch (err) {
       errors.push(`Patch failed on ${safe.rel}: ${err instanceof Error ? err.message : String(err)}`);
@@ -219,6 +248,6 @@ export async function extractAndApplyPatches({
     applied_count: applied.length,
     applied,
     errors,
-    has_done_sentinel: /(?:^|\s)(?:<<DOCK_DONE>>|===DOCK_DONE===|DONE)\s*(?:`{3,})?\s*$/m.test(text.trim()),
+    has_done_sentinel: /(?:^|\s)`?(?:<<DOCK_DONE>>|={1,3}DOCK_DONE={1,3}|\[DOCK_DONE\]|DONE)`?\s*(?:`{3,})?\s*$/m.test(text.trim()),
   };
 }

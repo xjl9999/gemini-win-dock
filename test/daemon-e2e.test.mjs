@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +8,7 @@ import test from 'node:test';
 
 import { startFullDaemon } from '../bin/gemini-win-dock.mjs';
 import { callLocalHubHttp } from '../src/mcp-server.mjs';
+import { DockSupervisor } from '../src/supervisor.mjs';
 import { createSampleGitProject } from './helpers.mjs';
 
 function connectMockExtensionWs({ port, token, onCommand }) {
@@ -98,7 +99,7 @@ function connectMockExtensionWs({ port, token, onCommand }) {
   });
 }
 
-test('4. E2E Daemon + Lazy-stop Auto-Continue + Draft Test Verification + Promote Merge', async () => {
+test('5. E2E Daemon + Lazy-stop Auto-Continue + Draft Test Verification + Promote Merge', async () => {
   const rootTmp = await mkdtemp(join(tmpdir(), 'gwd-e2e-'));
   let daemon = null;
   let extWs = null;
@@ -113,9 +114,9 @@ test('4. E2E Daemon + Lazy-stop Auto-Continue + Draft Test Verification + Promot
       port: 0,
       stateDir,
       supervisorOpts: {
-        postToolQuietMs: 300,
-        pollIntervalMs: 120,
-        humanizeDelayRangeMs: [10, 20],
+        postToolQuietMs: 250,
+        pollIntervalMs: 110,
+        humanizeDelayRangeMs: [5, 15],
       },
     });
     const { port, token } = daemon.hub;
@@ -133,13 +134,13 @@ test('4. E2E Daemon + Lazy-stop Auto-Continue + Draft Test Verification + Promot
           workerCalls += 1;
           currentReply = [
             '已完成测试编写：',
-            '<<<FILE: test/scale.test.mjs>>>',
+            '===FILE: test/scale.test.mjs===',
             'import test from "node:test";',
             'import assert from "node:assert/strict";',
             'import { scale } from "../src/math.mjs";',
             'test("scale multiplies by 10", () => { assert.equal(scale(5), 50); });',
-            '<<<END_FILE>>>',
-            '<<DOCK_DONE>>',
+            '===END_FILE===',
+            '===DOCK_DONE===',
           ].join('\n');
           return { tab_id: 777, baseline_turn_count: 1 };
         }
@@ -197,6 +198,125 @@ test('4. E2E Daemon + Lazy-stop Auto-Continue + Draft Test Verification + Promot
     assert.equal(prom.data.promoted, true);
     const landed = await stat(join(repoDir, 'test', 'scale.test.mjs')).then(s => s.isFile(), () => false);
     assert.equal(landed, true);
+  } finally {
+    extWs?.close();
+    await daemon?.hub.close().catch(() => {});
+    await rm(rootTmp, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('6. Read-Only Zero-Worktree Instant Audit Mode + Daemon Restart Recovery & ISO Week Rollover', async () => {
+  const rootTmp = await mkdtemp(join(tmpdir(), 'gwd-ro-'));
+  let daemon = null;
+  let extWs = null;
+  try {
+    const repoDir = await createSampleGitProject(rootTmp);
+    const stateDir = join(rootTmp, 'ro-data');
+
+    // Seed an orphaned "running" task on disk + last week's stats to verify restart recovery & ISO week rollover
+    await mkdir(join(stateDir, 'tasks'), { recursive: true });
+    await writeFile(
+      join(stateDir, 'tasks', 'gwd_orphan_1.json'),
+      JSON.stringify({ task_id: 'gwd_orphan_1', title: 'Orphaned Task', mode: 'local_relay', status: 'running', created_at_ms: Date.now() - 5000 }),
+      'utf8',
+    );
+    await writeFile(
+      join(stateDir, 'stats.json'),
+      JSON.stringify({
+        week_key: '2025-W01',
+        weekly_tasks_completed: 7,
+        weekly_turns_saved: 28,
+        lifetime_tasks_completed: 12,
+        lifetime_turns_saved: 50,
+      }),
+      'utf8',
+    );
+
+    const supCheck = await new DockSupervisor({
+      stateDir,
+      callExtension: async () => ({}),
+      nowFn: () => new Date('2026-12-12T12:00:00Z'),
+    }).init();
+
+    const orphanSt = await supCheck.getStatus({ task_id: 'gwd_orphan_1' });
+    assert.equal(orphanSt.status, 'interrupted');
+    assert.equal(supCheck.stats.weekly_tasks_completed, 0, 'Weekly tasks must reset on new ISO week');
+    assert.equal(supCheck.stats.lifetime_tasks_completed, 12, 'Lifetime tasks must be preserved across week rollover');
+
+    // Now start full daemon and test read_only: true audit dispatch (0 worktree created!)
+    daemon = await startFullDaemon({
+      port: 0,
+      stateDir,
+      supervisorOpts: {
+        postToolQuietMs: 180,
+        pollIntervalMs: 90,
+        humanizeDelayRangeMs: [5, 10],
+      },
+    });
+    const { port, token } = daemon.hub;
+
+    extWs = await connectMockExtensionWs({
+      port,
+      token,
+      onCommand: async (action) => {
+        if (action === 'allocate_and_send') {
+          return { tab_id: 888, baseline_turn_count: 0 };
+        }
+        if (action === 'poll_worker') {
+          return {
+            ok: true,
+            generating: false,
+            has_unhandled_confirm_card: false,
+            denied_forbidden_tool: null,
+            turn_count: 1,
+            latest_reply: [
+              '## 结论',
+              '`scale(n)` 未校验 `Number.isFinite(n)`，传入 `undefined` 会返回 `NaN`。',
+              '## 发现与定位',
+              '- `src/math.mjs`: 第 2 行直接执行乘法。',
+              '## 修复或优化建议',
+              '- 增加类型断言或默认回退。',
+              '===DOCK_DONE===',
+            ].join('\n'),
+          };
+        }
+        return { ok: true };
+      },
+    });
+
+    const disp = await callLocalHubHttp({
+      port,
+      token,
+      method: 'POST',
+      path: '/api/dispatch',
+      body: {
+        dir: repoDir,
+        brief: '审查 src/math.mjs 的边界输入隐患',
+        files: ['src/math.mjs'],
+        read_only: true,
+        wait_sec: 10,
+      },
+    });
+    assert.equal(disp.data.ok, true);
+    assert.equal(disp.data.read_only, true);
+    assert.equal(disp.data.status, 'completed');
+    assert.match(disp.data.result_markdown, /Number\.isFinite/);
+    assert.equal(disp.data.result_markdown.includes('===DOCK_DONE==='), false, 'Trailing sentinel must be stripped');
+
+    // Verify 0 sandbox worktrees were created on disk for read_only mode
+    const sandboxCreated = await stat(join(stateDir, 'gwd_sandboxes')).then(() => true, () => false);
+    assert.equal(sandboxCreated, false, 'read_only mode must create 0 worktree sandboxes');
+
+    // Calling promote on a read_only task must return a clear READ_ONLY_TASK_NO_PROMOTE code
+    const badProm = await callLocalHubHttp({
+      port,
+      token,
+      method: 'POST',
+      path: '/api/promote',
+      body: { task_id: disp.data.task_id },
+    });
+    assert.equal(badProm.data.ok, false);
+    assert.equal(badProm.data.code, 'READ_ONLY_TASK_NO_PROMOTE');
   } finally {
     extWs?.close();
     await daemon?.hub.close().catch(() => {});
