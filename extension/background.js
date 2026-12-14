@@ -113,7 +113,11 @@ async function getSettings() {
   return { port, token };
 }
 
-function waitForTabComplete(tabId, timeoutMs = 20_000) {
+function waitForTabComplete(tabId, expectedUrl = '', timeoutMs = 15_000) {
+  const nonceMatch = /[?&]_n=([^&#]+)/.exec(String(expectedUrl || ''));
+  const expectedNonce = nonceMatch ? nonceMatch[1] : '';
+  const urlMatches = (u) => !expectedNonce || String(u || '').includes(expectedNonce);
+
   return new Promise((resolve) => {
     let done = false;
     const finish = () => {
@@ -124,13 +128,20 @@ function waitForTabComplete(tabId, timeoutMs = 20_000) {
       void injectKeepAwakeForWorkerTab(tabId);
       setTimeout(resolve, 650);
     };
-    const listener = (tid, info) => {
-      if (tid === tabId && info.status === 'complete') finish();
+    const listener = (tid, info, tab) => {
+      if (tid === tabId && info.status === 'complete' && urlMatches(tab?.url)) finish();
     };
     const timer = setTimeout(finish, timeoutMs);
     chrome.tabs.onUpdated.addListener(listener);
     chrome.tabs.get(tabId, (tab) => {
-      if (!chrome.runtime.lastError && tab?.status === 'complete') finish();
+      if (
+        !chrome.runtime.lastError &&
+        tab?.status === 'complete' &&
+        !tab?.pendingUrl &&
+        urlMatches(tab?.url)
+      ) {
+        finish();
+      }
     });
   });
 }
@@ -177,7 +188,7 @@ async function createDedicatedWorkerTab() {
   const slot = { tabId: tab.id, busy: false, taskId: null, uses: 0 };
   workerPool.set(tab.id, slot);
   await chrome.tabs.update(tab.id, { autoDiscardable: false, muted: true }).catch(() => {});
-  await waitForTabComplete(tab.id);
+  await waitForTabComplete(tab.id, targetUrl);
   await savePoolState();
   return slot;
 }
@@ -200,8 +211,9 @@ async function acquireWorkerSlot(requestedTabId = null, requestedMode = 'local_r
         (slot.lastWebMode && slot.lastWebMode !== requestedWebMode) ||
         (slot.uses > 0 && requestedWebMode === 'task');
       if (needFreshPage) {
-        await chrome.tabs.update(slot.tabId, { url: freshWorkerUrl(), autoDiscardable: false }).catch(() => {});
-        await waitForTabComplete(slot.tabId);
+        const nextUrl = freshWorkerUrl();
+        await chrome.tabs.update(slot.tabId, { url: nextUrl, autoDiscardable: false }).catch(() => {});
+        await waitForTabComplete(slot.tabId, nextUrl);
         slot.uses = 0;
         await savePoolState();
       }
@@ -271,8 +283,9 @@ async function handleHubCommand(action, params = {}) {
       let res = await sendTabMessageWithRetry(slot.tabId, msgPayload, 6);
       if (!res?.ok && !params.tab_id) {
         // Self-heal stale/frozen background tab once by forcing a fresh nonce navigation
-        await chrome.tabs.update(slot.tabId, { url: freshWorkerUrl(), autoDiscardable: false }).catch(() => {});
-        await waitForTabComplete(slot.tabId);
+        const healUrl = freshWorkerUrl();
+        await chrome.tabs.update(slot.tabId, { url: healUrl, autoDiscardable: false }).catch(() => {});
+        await waitForTabComplete(slot.tabId, healUrl);
         slot.uses = 1;
         res = await sendTabMessageWithRetry(slot.tabId, msgPayload, 6);
       }
@@ -326,6 +339,21 @@ async function handleHubCommand(action, params = {}) {
       await savePoolState();
     }
     return { ok: true };
+  }
+
+  if (action === 'release_task_tabs') {
+    await rehydratePoolOnce();
+    const targetTaskId = String(params.task_id || '');
+    let released = 0;
+    for (const slot of workerPool.values()) {
+      if (targetTaskId && slot.taskId === targetTaskId) {
+        slot.busy = false;
+        slot.taskId = null;
+        released += 1;
+      }
+    }
+    if (released > 0) await savePoolState();
+    return { ok: true, released };
   }
 
   if (action === 'reload_extension') {

@@ -593,7 +593,7 @@ export class DockSupervisor {
           model: requestedModel,
           thinking: requestedThinking,
           prompt: promptToSend,
-        }, 28_000);
+        }, 55_000);
         record.worker_tab_id = slotRes.tab_id;
         record.baseline_turn_count = Number(slotRes.baseline_turn_count || 0);
         record.mention_attached = Boolean(slotRes.mention_attached);
@@ -606,6 +606,7 @@ export class DockSupervisor {
         await this._saveTask(record);
         this._startWatchdog(record.task_id);
       } catch (err) {
+        await this.callExtension('release_task_tabs', { task_id: taskId }, 5_000).catch(() => {});
         record.status = 'failed';
         record.error = err instanceof Error ? err.message : String(err);
         record.completed_at = this.nowFn().toISOString();
@@ -1132,7 +1133,7 @@ export class DockSupervisor {
       tab_id: rec.worker_tab_id,
       mode: rec.mode,
       prompt: followupPrompt,
-    }, 25_000);
+    }, 40_000);
     rec.worker_tab_id = slotRes.tab_id;
     rec.baseline_turn_count = Number(slotRes.baseline_turn_count || 0);
     rec.last_prompt_sent_at = Date.now();

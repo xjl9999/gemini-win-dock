@@ -83,8 +83,8 @@ export async function startFullDaemon({
   return { hub, supervisor };
 }
 
-async function setupAgentConfig({ agent = 'claude', dryRun = false } = {}) {
-  const home = homedir();
+export async function setupAgentConfig({ agent = 'claude', dryRun = false, homeDir = homedir() } = {}) {
+  const home = homeDir;
   const target = agent.toLowerCase();
   const gwdToolNames = ['gemini_dispatch', 'gemini_status', 'gemini_followup', 'gemini_promote', 'gemini_discard'];
   const mcpEntry = {
@@ -106,19 +106,39 @@ async function setupAgentConfig({ agent = 'claude', dryRun = false } = {}) {
     mcpEntry.enabledTools = gwdToolNames;
   } else if (target === 'codex') {
     const codexToml = join(home, '.codex', 'config.toml');
+    const existing = await readFile(codexToml, 'utf8').catch(() => '');
+    const usesDsyCodexRelay = existing.includes('dsy-mcp-relay.mjs');
     const snippet = [
       '',
       '[mcp_servers.gemini_win_dock]',
       `command = ${JSON.stringify(process.execPath)}`,
       `args = [${JSON.stringify(SELF_BIN)}, "mcp"]`,
+      'startup_timeout_sec = 30',
+      'tool_timeout_sec = 120',
+      '',
+      '[mcp_servers.gemini_win_dock.env]',
+      'NO_PROXY = "127.0.0.1,localhost,::1"',
       '',
     ].join('\n');
-    if (dryRun) return { ok: true, dry_run: true, agent: target, config_path: codexToml, snippet };
-    const existing = await readFile(codexToml, 'utf8').catch(() => '');
-    if (!existing.includes('[mcp_servers.gemini_win_dock]')) {
+    if (dryRun) {
+      return {
+        ok: true,
+        dry_run: true,
+        agent: target,
+        config_path: codexToml,
+        integrated_via_dongshouya_relay: usesDsyCodexRelay,
+        snippet: usesDsyCodexRelay ? null : snippet,
+      };
+    }
+    if (!usesDsyCodexRelay && !existing.includes('[mcp_servers.gemini_win_dock]')) {
       await writeConfigWithBackupAtomic(codexToml, existing + snippet);
     }
-    return { ok: true, agent: target, config_path: codexToml };
+    return {
+      ok: true,
+      agent: target,
+      config_path: codexToml,
+      integrated_via_dongshouya_relay: usesDsyCodexRelay,
+    };
   } else {
     throw new Error(`Unsupported --agent '${agent}'. Choose: antigravity | claude | cursor | codex`);
   }
@@ -133,8 +153,8 @@ async function setupAgentConfig({ agent = 'claude', dryRun = false } = {}) {
   // If Dongshouya unified relay is already mounted in Antigravity, unlock the 5 subagent tools in enabledTools (0 duplicate servers)
   const dsyServer = obj.mcpServers.dongshouya;
   const usesDsyRelay = Array.isArray(dsyServer?.args) && dsyServer.args.some(a => String(a).includes('dsy-mcp-relay.mjs'));
-  if (target === 'antigravity' && usesDsyRelay) {
-    if (Array.isArray(dsyServer.enabledTools)) {
+  if (usesDsyRelay) {
+    if (target === 'antigravity' && Array.isArray(dsyServer.enabledTools)) {
       for (const name of gwdToolNames) {
         if (!dsyServer.enabledTools.includes(name)) dsyServer.enabledTools.push(name);
       }
@@ -166,7 +186,7 @@ async function setupAgentConfig({ agent = 'claude', dryRun = false } = {}) {
     } catch {}
   }
 
-  return { ok: true, agent: target, config_path: configPath, integrated_via_dongshouya_relay: Boolean(target === 'antigravity' && usesDsyRelay) };
+  return { ok: true, agent: target, config_path: configPath, integrated_via_dongshouya_relay: Boolean(usesDsyRelay) };
 }
 
 async function runCli() {

@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { startFullDaemon } from '../bin/gemini-win-dock.mjs';
+import { setupAgentConfig, startFullDaemon } from '../bin/gemini-win-dock.mjs';
 import { callLocalHubHttp } from '../src/mcp-server.mjs';
 import { DockSupervisor } from '../src/supervisor.mjs';
 import { createSampleGitProject } from './helpers.mjs';
@@ -333,5 +333,34 @@ test('6. Read-Only Zero-Worktree Instant Audit Mode + Daemon Restart Recovery & 
     extWs?.close();
     await daemon?.hub.close().catch(() => {});
     await rm(rootTmp, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('setupAgentConfig hardens standalone Codex config.toml and skips duplicates when Dongshouya relay is present', async () => {
+  const fakeHome = await mkdtemp(join(tmpdir(), 'gwd-codex-cfg-'));
+  try {
+    // 1. Standalone open-source Codex user: writes [mcp_servers.gemini_win_dock] with timeouts & NO_PROXY
+    const r1 = await setupAgentConfig({ agent: 'codex', homeDir: fakeHome });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.integrated_via_dongshouya_relay, false);
+    const writtenToml = await readFile(join(fakeHome, '.codex', 'config.toml'), 'utf8');
+    assert.match(writtenToml, /\[mcp_servers\.gemini_win_dock\]/);
+    assert.match(writtenToml, /startup_timeout_sec = 30/);
+    assert.match(writtenToml, /tool_timeout_sec = 120/);
+    assert.match(writtenToml, /NO_PROXY = "127\.0\.0\.1,localhost,::1"/);
+
+    // 2. Machine already running Dongshouya unified relay: skips duplicate [mcp_servers.gemini_win_dock]
+    await writeFile(
+      join(fakeHome, '.codex', 'config.toml'),
+      '[mcp_servers.dongshouya]\ncommand = "node"\nargs = ["gateway/dsy-mcp-relay.mjs", "--channel=codex"]\n',
+      'utf8',
+    );
+    const r2 = await setupAgentConfig({ agent: 'codex', homeDir: fakeHome });
+    assert.equal(r2.ok, true);
+    assert.equal(r2.integrated_via_dongshouya_relay, true);
+    const dsyToml = await readFile(join(fakeHome, '.codex', 'config.toml'), 'utf8');
+    assert.equal(dsyToml.includes('[mcp_servers.gemini_win_dock]'), false);
+  } finally {
+    await rm(fakeHome, { recursive: true, force: true }).catch(() => {});
   }
 });
