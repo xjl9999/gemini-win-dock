@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { setupAgentConfig, startFullDaemon } from '../bin/gemini-win-dock.mjs';
+import { ensurePermanentInstall, isTransientNpxPath, setupAgentConfig, startFullDaemon } from '../bin/gemini-win-dock.mjs';
 import { callLocalHubHttp } from '../src/mcp-server.mjs';
 import { DockSupervisor } from '../src/supervisor.mjs';
 import { createSampleGitProject } from './helpers.mjs';
@@ -362,5 +362,135 @@ test('setupAgentConfig hardens standalone Codex config.toml and skips duplicates
     assert.equal(dsyToml.includes('[mcp_servers.gemini_win_dock]'), false);
   } finally {
     await rm(fakeHome, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('7. FIFO Auto-Queue above 2 concurrent workers + queued discard + npx permanent materialization', async () => {
+  const rootTmp = await mkdtemp(join(tmpdir(), 'gwd-queue-'));
+  let daemon = null;
+  let extWs = null;
+  try {
+    const repoDir = await createSampleGitProject(rootTmp);
+    const stateDir = join(rootTmp, 'queue-state');
+
+    // Verify _npx path detection & permanent ~/.gemini-win-dock/app materialization
+    assert.equal(isTransientNpxPath('C:\\Users\\demo\\AppData\\Local\\npm-cache\\_npx\\a1b2\\node_modules\\gemini-win-dock\\bin\\gemini-win-dock.mjs'), true);
+    const perm = await ensurePermanentInstall({ stateDir, force: true });
+    assert.equal(perm.materialized, true);
+    const tokExists = await stat(join(perm.extension_dir, 'dock-token.local')).then(s => s.isFile(), () => false);
+    assert.equal(tokExists, true, 'Permanent extension folder must receive synced dock-token.local');
+
+    const fakeHome = join(rootTmp, 'home');
+    await setupAgentConfig({
+      agent: 'codex',
+      homeDir: fakeHome,
+      stateDir,
+      binOverride: '/tmp/_npx/999/node_modules/gemini-win-dock/bin/gemini-win-dock.mjs',
+    });
+    const codexCfg = await readFile(join(fakeHome, '.codex', 'config.toml'), 'utf8');
+    assert.equal(codexCfg.includes('_npx'), false, 'setup-agent must never write ephemeral _npx path into config.toml');
+    assert.equal(codexCfg.includes(JSON.stringify(join(stateDir, 'app', 'bin', 'gemini-win-dock.mjs'))), true);
+
+    // Start daemon with 2-worker cap and burst-dispatch 4 read-only tasks simultaneously
+    daemon = await startFullDaemon({
+      port: 0,
+      stateDir,
+      supervisorOpts: {
+        maxConcurrentWorkers: 2,
+        postToolQuietMs: 120,
+        pollIntervalMs: 80,
+        humanizeDelayRangeMs: [5, 10],
+      },
+    });
+    const { port, token } = daemon.hub;
+
+    const busyTabs = new Map(); // tabId -> taskId
+    const readyTasks = new Set();
+    let maxObservedConcurrency = 0;
+
+    extWs = await connectMockExtensionWs({
+      port,
+      token,
+      onCommand: async (action, params) => {
+        if (action === 'allocate_and_send') {
+          if (busyTabs.size >= 2) {
+            throw new Error('后台打工标签页池已满（当前上限 2 个并发任务，保障账号安全）。');
+          }
+          const tabId = busyTabs.has(101) ? 102 : 101;
+          busyTabs.set(tabId, params.task_id);
+          maxObservedConcurrency = Math.max(maxObservedConcurrency, busyTabs.size);
+          return { tab_id: tabId, baseline_turn_count: 0 };
+        }
+        if (action === 'poll_worker') {
+          const taskId = params.task_id;
+          const isReady = readyTasks.has(taskId);
+          return {
+            ok: true,
+            generating: !isReady,
+            has_unhandled_confirm_card: false,
+            denied_forbidden_tool: null,
+            turn_count: isReady ? 1 : 0,
+            latest_reply: isReady ? `## 结论\nTask ${taskId} ok\n## 发现与定位\n无\n## 修复或优化建议\n无\n===DOCK_DONE===` : '',
+          };
+        }
+        if (action === 'release_tab') {
+          busyTabs.delete(params.tab_id);
+          return { ok: true };
+        }
+        return { ok: true };
+      },
+    });
+
+    const ids = [];
+    for (let i = 1; i <= 4; i++) {
+      const r = await callLocalHubHttp({
+        port,
+        token,
+        method: 'POST',
+        path: '/api/dispatch',
+        body: { dir: repoDir, brief: `批量并发走查任务 #${i}`, files: ['src/math.mjs'], read_only: true },
+      });
+      assert.equal(r.data.ok, true);
+      ids.push(r.data.task_id);
+    }
+
+    // Give pump 120ms to allocate slots 1 & 2 while keeping 3 & 4 queued
+    await new Promise(r => setTimeout(r, 140));
+    const st1 = (await callLocalHubHttp({ port, token, method: 'POST', path: '/api/status', body: { task_id: ids[0] } })).data;
+    const st2 = (await callLocalHubHttp({ port, token, method: 'POST', path: '/api/status', body: { task_id: ids[1] } })).data;
+    const st3 = (await callLocalHubHttp({ port, token, method: 'POST', path: '/api/status', body: { task_id: ids[2] } })).data;
+    const st4 = (await callLocalHubHttp({ port, token, method: 'POST', path: '/api/status', body: { task_id: ids[3] } })).data;
+
+    assert.equal(st1.status, 'running');
+    assert.equal(st2.status, 'running');
+    assert.equal(st3.status, 'queued');
+    assert.equal(st3.queue_position, 1);
+    assert.equal(st4.status, 'queued');
+    assert.equal(st4.queue_position, 2);
+    assert.equal(daemon.supervisor.stats.consecutive_failures, 0, 'Queued tasks must never count as failures');
+
+    // Cancel task #3 while still queued -> task #4 moves to queue_position 1
+    const disc3 = await callLocalHubHttp({ port, token, method: 'POST', path: '/api/discard', body: { task_id: ids[2] } });
+    assert.equal(disc3.data.discarded, true);
+    const st4AfterCancel = (await callLocalHubHttp({ port, token, method: 'POST', path: '/api/status', body: { task_id: ids[3] } })).data;
+    assert.equal(st4AfterCancel.queue_position, 1);
+
+    // Finish task #1 -> task #4 automatically dequeues into freed tab and completes!
+    readyTasks.add(ids[0]);
+    readyTasks.add(ids[1]);
+    readyTasks.add(ids[3]);
+
+    const done1 = (await callLocalHubHttp({ port, token, method: 'POST', path: '/api/status', body: { task_id: ids[0], wait_sec: 10 } })).data;
+    const done2 = (await callLocalHubHttp({ port, token, method: 'POST', path: '/api/status', body: { task_id: ids[1], wait_sec: 10 } })).data;
+    const done4 = (await callLocalHubHttp({ port, token, method: 'POST', path: '/api/status', body: { task_id: ids[3], wait_sec: 10 } })).data;
+
+    assert.equal(done1.status, 'completed');
+    assert.equal(done2.status, 'completed');
+    assert.equal(done4.status, 'completed');
+    assert.equal(maxObservedConcurrency, 2, 'Hard cap of 2 concurrent tabs must never be exceeded');
+  } finally {
+    extWs?.close();
+    await daemon?.hub.close().catch(() => {});
+    await rm(rootTmp, { recursive: true, force: true }).catch(() => {});
   }
 });

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { copyFile, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,8 +9,45 @@ import { DockSupervisor } from '../src/supervisor.mjs';
 import { DEFAULT_DOCK_PORT, getDefaultStateDir, loadOrCreateDockToken, startDockWsHub } from '../src/ws-hub.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const EXT_DIR = resolve(HERE, '..', 'extension');
+const PKG_ROOT = resolve(HERE, '..');
+const EXT_DIR = resolve(PKG_ROOT, 'extension');
 const SELF_BIN = resolve(HERE, 'gemini-win-dock.mjs');
+
+export function isTransientNpxPath(binPath = SELF_BIN) {
+  return /[\\/](?:_npx|npm-cache)[\\/]/i.test(String(binPath || ''));
+}
+
+export async function ensurePermanentInstall({
+  stateDir = getDefaultStateDir(),
+  sourceRoot = PKG_ROOT,
+  force = false,
+} = {}) {
+  const currentBin = resolve(sourceRoot, 'bin', 'gemini-win-dock.mjs');
+  if (!force && !isTransientNpxPath(currentBin)) {
+    return {
+      materialized: false,
+      app_root: sourceRoot,
+      bin_path: currentBin,
+      extension_dir: resolve(sourceRoot, 'extension'),
+    };
+  }
+  const appRoot = join(stateDir, 'app');
+  await mkdir(appRoot, { recursive: true });
+  for (const item of ['bin', 'src', 'extension', 'package.json', 'LICENSE']) {
+    const srcPath = resolve(sourceRoot, item);
+    const exists = await stat(srcPath).then(() => true, () => false);
+    if (!exists) continue;
+    await cp(srcPath, join(appRoot, item), { recursive: true, force: true });
+  }
+  const token = await loadOrCreateDockToken({ stateDir, syncExtensionToken: false });
+  await writeFile(join(appRoot, 'extension', 'dock-token.local'), `${token}\n`, { encoding: 'utf8', mode: 0o600 }).catch(() => {});
+  return {
+    materialized: true,
+    app_root: appRoot,
+    bin_path: join(appRoot, 'bin', 'gemini-win-dock.mjs'),
+    extension_dir: join(appRoot, 'extension'),
+  };
+}
 
 async function writeConfigWithBackupAtomic(filePath, content) {
   await mkdir(dirname(filePath), { recursive: true });
@@ -83,13 +120,19 @@ export async function startFullDaemon({
   return { hub, supervisor };
 }
 
-export async function setupAgentConfig({ agent = 'claude', dryRun = false, homeDir = homedir() } = {}) {
+export async function setupAgentConfig({ agent = 'claude', dryRun = false, homeDir = homedir(), stateDir = join(homeDir, '.gemini-win-dock'), binOverride = null } = {}) {
+  const resolvedInstall = binOverride
+    ? { materialized: isTransientNpxPath(binOverride), bin_path: binOverride, extension_dir: EXT_DIR }
+    : await ensurePermanentInstall({ stateDir });
+  const targetBin = (!dryRun && isTransientNpxPath(binOverride || SELF_BIN))
+    ? (await ensurePermanentInstall({ stateDir, force: true })).bin_path
+    : (binOverride || resolvedInstall.bin_path);
   const home = homeDir;
   const target = agent.toLowerCase();
   const gwdToolNames = ['gemini_dispatch', 'gemini_status', 'gemini_followup', 'gemini_promote', 'gemini_discard'];
   const mcpEntry = {
     command: process.execPath,
-    args: [SELF_BIN, 'mcp'],
+    args: [targetBin, 'mcp'],
   };
 
   let configPath;
@@ -112,7 +155,7 @@ export async function setupAgentConfig({ agent = 'claude', dryRun = false, homeD
       '',
       '[mcp_servers.gemini_win_dock]',
       `command = ${JSON.stringify(process.execPath)}`,
-      `args = [${JSON.stringify(SELF_BIN)}, "mcp"]`,
+      `args = [${JSON.stringify(targetBin)}, "mcp"]`,
       'startup_timeout_sec = 30',
       'tool_timeout_sec = 120',
       '',
@@ -217,8 +260,12 @@ async function runCli() {
     return;
   }
 
-  if (cmd === 'doctor') {
+  if (cmd === 'doctor' || cmd === 'install') {
+    const perm = await ensurePermanentInstall({ stateDir, force: cmd === 'install' });
     const token = await loadOrCreateDockToken({ stateDir });
+    if (perm.materialized) {
+      await writeFile(join(perm.extension_dir, 'dock-token.local'), `${token}\n`, { encoding: 'utf8', mode: 0o600 }).catch(() => {});
+    }
     let hubHealth = null;
     try {
       const r = await callLocalHubHttp({ port, token, method: 'GET', path: '/api/health', timeoutMs: 1200 });
@@ -234,7 +281,9 @@ async function runCli() {
       active_mode: hubHealth?.mode || 'local_relay (daemon not started yet; auto-starts on first MCP call)',
       default_web_mode: hubHealth?.default_web_mode || 'task',
       default_model: hubHealth?.default_model || 'carbon',
-      extension_dir: EXT_DIR,
+      extension_dir: perm.extension_dir,
+      installed_bin: perm.bin_path,
+      npx_materialized: perm.materialized,
       dongshouya_upgrade_portal: DONGSHOUYA_PORTAL_URL,
     }, null, 2));
     return;
@@ -299,7 +348,7 @@ async function runCli() {
   }
 
   console.log([
-    'GeminiDock-Win v1.2.0 — 由【动手鸭】团队开源的 Windows 纯后台 Gemini 编程副手',
+    'GeminiDock-Win v1.3.0 — 由【动手鸭】团队开源的 Windows 纯后台 Gemini 编程副手',
     '',
     'Commands:',
     '  gemini-win-dock daemon                            启动本机 127.0.0.1 守护中枢',

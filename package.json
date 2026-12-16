@@ -1,6 +1,6 @@
 {
   "name": "gemini-win-dock",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Turn your subscribed Gemini Web account on Windows into a pure-background, zero-focus-steal coding subagent for Antigravity, Claude Code, Cursor & Codex. Open-sourced by the Dongshouya (动手鸭) team.",
   "type": "module",
   "license": "MIT",
@@ -35,5 +35,14 @@
     "cursor",
     "codex",
     "dongshouya"
+  ],
+  "files": [
+    "bin/",
+    "src/",
+    "extension/",
+    "!extension/dock-token.local",
+    "docs/",
+    "README.md",
+    "LICENSE"
   ]
 }

@@ -22,11 +22,11 @@
   const dismissBtn = document.getElementById('dismissBtn');
 
   function render(res) {
-    const connected = Boolean(res?.connected);
-    connPill.textContent = connected ? `在线 · 打工页 ${res.worker_tabs || 0}/2` : '守护未启动';
-    connPill.classList.toggle('on', connected);
-
     const hub = res?.hub || {};
+    const connected = Boolean(res?.connected);
+    const qSuffix = hub.queued_count > 0 ? ` · 排队 ${hub.queued_count}` : '';
+    connPill.textContent = connected ? `在线 · 打工页 ${res.worker_tabs || 0}/2${qSuffix}` : '守护未启动';
+    connPill.classList.toggle('on', connected);
     if (hub.portal_url) portalUrl = hub.portal_url;
     const st = hub.stats || {};
     statsText.textContent = `已省 ${st.weekly_turns_saved || 0} 轮主力额度 · 完工 ${st.weekly_tasks_completed || 0} 单`;

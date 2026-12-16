@@ -24,6 +24,7 @@ export const MAX_TEST_FIX_ROUNDS = 2;
 export const FAILURE_STREAK_LIMIT = 3;
 export const DEFAULT_POST_TOOL_QUIET_MS = 5000;
 export const MAX_STATUS_WAIT_SEC = 25;
+export const DEFAULT_MAX_CONCURRENT_WORKERS = 2;
 
 const DONE_SENTINEL_TAIL_RE = /(?:^|\s)`?(?:<<DOCK_DONE>>|={1,3}DOCK_DONE={1,3}|\[DOCK_DONE\]|DONE)`?\s*(?:`{3,})?\s*$/m;
 
@@ -186,6 +187,7 @@ export class DockSupervisor {
     postToolQuietMs = DEFAULT_POST_TOOL_QUIET_MS,
     pollIntervalMs = 2800,
     humanizeDelayRangeMs = [1600, 2900],
+    maxConcurrentWorkers = DEFAULT_MAX_CONCURRENT_WORKERS,
     nowFn = () => new Date(),
   } = {}) {
     this.stateDir = resolve(stateDir);
@@ -196,6 +198,7 @@ export class DockSupervisor {
     this.postToolQuietMs = postToolQuietMs;
     this.pollIntervalMs = pollIntervalMs;
     this.humanizeDelayRangeMs = humanizeDelayRangeMs;
+    this.maxConcurrentWorkers = Math.max(1, Number(maxConcurrentWorkers) || DEFAULT_MAX_CONCURRENT_WORKERS);
     this.nowFn = nowFn;
 
     this.tasks = new Map();
@@ -225,6 +228,21 @@ export class DockSupervisor {
       paused_reason: null,
     };
     this._dispatchMutex = Promise.resolve();
+    this._waitQueue = []; // [{ taskId, promptToSend }]
+    this._startingCount = 0;
+  }
+
+  _getQueuePosition(taskId) {
+    const idx = this._waitQueue.findIndex(item => item.taskId === taskId);
+    return idx === -1 ? 0 : idx + 1;
+  }
+
+  _countRunningSlots() {
+    let running = 0;
+    for (const t of this.tasks.values()) {
+      if (t.status === 'running') running += 1;
+    }
+    return running + this._startingCount;
   }
 
   async _ensureCurrentWeekStats(persistIfChanged = false) {
@@ -312,6 +330,7 @@ export class DockSupervisor {
     this.stats.pool_paused = false;
     this.stats.paused_reason = null;
     await writeJsonAtomic(this.statsFile, this.stats);
+    this._pumpQueue();
     return { ok: true, pool_paused: false };
   }
 
@@ -384,6 +403,9 @@ export class DockSupervisor {
       dismissed_promo: this.config.dismissedPromo,
       portal_url: DONGSHOUYA_PORTAL_URL,
       stats: this.stats,
+      max_concurrent_workers: this.maxConcurrentWorkers,
+      running_count: [...this.tasks.values()].filter(t => t.status === 'running').length,
+      queued_count: this._waitQueue.length,
       active_count: [...this.tasks.values()].filter(t => t.status === 'running' || t.status === 'queued').length,
       recent_tasks: recent,
     };
@@ -582,45 +604,17 @@ export class DockSupervisor {
     };
     await this._saveTask(record);
 
-    // Serialize initial tab allocation & prompt injection, then supervise concurrently in background!
-    this._dispatchMutex = this._dispatchMutex.then(async () => {
-      try {
-        await this._humanizedPause();
-        const slotRes = await this.callExtension('allocate_and_send', {
-          task_id: taskId,
-          mode: effectiveMode,
-          web_mode: effectiveWebMode,
-          model: requestedModel,
-          thinking: requestedThinking,
-          prompt: promptToSend,
-        }, 55_000);
-        record.worker_tab_id = slotRes.tab_id;
-        record.baseline_turn_count = Number(slotRes.baseline_turn_count || 0);
-        record.mention_attached = Boolean(slotRes.mention_attached);
-        record.actual_web_mode = slotRes.actual_web_mode || effectiveWebMode;
-        record.actual_model = slotRes.actual_model || null;
-        record.actual_thinking = slotRes.actual_thinking || null;
-        record.status = 'running';
-        record.turns_count = 1;
-        record.last_prompt_sent_at = Date.now();
-        await this._saveTask(record);
-        this._startWatchdog(record.task_id);
-      } catch (err) {
-        await this.callExtension('release_task_tabs', { task_id: taskId }, 5_000).catch(() => {});
-        record.status = 'failed';
-        record.error = err instanceof Error ? err.message : String(err);
-        record.completed_at = this.nowFn().toISOString();
-        await this._saveTask(record);
-        await this._registerOutcome(false, 0, 0, record.error);
-      }
-    });
+    // Enqueue task into FIFO waiting hall and pump up to maxConcurrentWorkers (default 2) tabs!
+    this._waitQueue.push({ taskId, promptToSend });
+    const initialQueuePos = this._getQueuePosition(taskId);
+    this._pumpQueue();
 
     const waitSec = Math.min(MAX_STATUS_WAIT_SEC, Math.max(0, Number(args.wait_sec || 0)));
     if (waitSec > 0) {
-      await this._dispatchMutex;
       return this.getStatus({ task_id: taskId, wait_sec: waitSec });
     }
 
+    const latestQueuePos = this._getQueuePosition(taskId);
     return {
       ok: true,
       task_id: taskId,
@@ -630,6 +624,8 @@ export class DockSupervisor {
       requested_thinking: requestedThinking || null,
       read_only: readOnly,
       status: record.status,
+      queue_position: latestQueuePos,
+      queued_ahead: Math.max(0, (latestQueuePos || initialQueuePos) - 1),
       isolation_mode: draft.isolation_mode,
       source_dir: draft.source_dir,
       working_dir: draft.working_dir,
@@ -671,12 +667,76 @@ export class DockSupervisor {
     await this._saveTask(record);
   }
 
+  _pumpQueue() {
+    this._dispatchMutex = this._dispatchMutex.then(async () => {
+      while (this._waitQueue.length > 0 && !this.stats.pool_paused) {
+        if (this._countRunningSlots() >= this.maxConcurrentWorkers) {
+          break;
+        }
+        const nextItem = this._waitQueue.shift();
+        if (!nextItem) break;
+        const record = await this._loadTask(nextItem.taskId);
+        if (!record || record.status !== 'queued') {
+          continue;
+        }
+        this._startingCount += 1;
+        try {
+          await this._humanizedPause();
+          // Re-check in case task was discarded during humanized pause
+          if (record.status !== 'queued') {
+            continue;
+          }
+          const slotRes = await this.callExtension('allocate_and_send', {
+            task_id: record.task_id,
+            mode: record.mode,
+            web_mode: record.web_mode,
+            model: record.requested_model,
+            thinking: record.requested_thinking || '',
+            prompt: nextItem.promptToSend,
+          }, 55_000);
+          record.worker_tab_id = slotRes.tab_id;
+          record.baseline_turn_count = Number(slotRes.baseline_turn_count || 0);
+          record.mention_attached = Boolean(slotRes.mention_attached);
+          record.actual_web_mode = slotRes.actual_web_mode || record.web_mode;
+          record.actual_model = slotRes.actual_model || null;
+          record.actual_thinking = slotRes.actual_thinking || null;
+          record.status = 'running';
+          record.turns_count = 1;
+          record.last_prompt_sent_at = Date.now();
+          await this._saveTask(record);
+          this._startWatchdog(record.task_id);
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          // If extension reports worker pool temporarily full, put task back at head of queue without penalty!
+          if (/标签页池已满|worker pool.*full/i.test(errMsg)) {
+            this._waitQueue.unshift(nextItem);
+            break;
+          }
+          await this.callExtension('release_task_tabs', { task_id: record.task_id }, 5_000).catch(() => {});
+          record.status = 'failed';
+          record.error = errMsg;
+          record.completed_at = this.nowFn().toISOString();
+          await this._saveTask(record);
+          await this._registerOutcome(false, 0, 0, record.error);
+        } finally {
+          this._startingCount = Math.max(0, this._startingCount - 1);
+        }
+      }
+    }).catch(() => {});
+  }
+
   async _releaseWorkerTab(record) {
-    if (!record.worker_tab_id) return;
-    await this.callExtension('release_tab', {
-      tab_id: record.worker_tab_id,
-      task_id: record.task_id,
-    }, 8000).catch(() => {});
+    try {
+      if (!record.worker_tab_id) return;
+      const tabId = record.worker_tab_id;
+      record.worker_tab_id = null;
+      await this.callExtension('release_tab', {
+        tab_id: tabId,
+        task_id: record.task_id,
+      }, 8000).catch(() => {});
+    } finally {
+      this._pumpQueue();
+    }
   }
 
   async _tickTask(taskId) {
@@ -1087,6 +1147,8 @@ export class DockSupervisor {
           actual_thinking: rec.actual_thinking || null,
           read_only: Boolean(rec.read_only),
           status: rec.status,
+          queue_position: rec.status === 'queued' ? this._getQueuePosition(rec.task_id) : 0,
+          queued_ahead: rec.status === 'queued' ? Math.max(0, this._getQueuePosition(rec.task_id) - 1) : 0,
           continue_count: rec.continue_count,
           test_fix_count: rec.test_fix_count,
           working_dir: rec.draft?.working_dir,
@@ -1167,6 +1229,7 @@ export class DockSupervisor {
   async discard({ task_id } = {}) {
     const rec = await this._loadTask(task_id);
     if (!rec) throw Object.assign(new Error(`Task not found: ${task_id}`), { code: 'TASK_NOT_FOUND' });
+    this._waitQueue = this._waitQueue.filter(item => item.taskId !== task_id);
     this._stopWatchdog(task_id);
     await this._releaseWorkerTab(rec);
     const out = await discardDraft(rec.draft);

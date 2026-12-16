@@ -20,7 +20,7 @@ export const DOCK_MCP_TOOLS = [
   {
     name: 'gemini_dispatch',
     description:
-      'Dispatch a coding, unit-testing, or code-audit task to your subscribed Gemini Web account running silently in a background Chrome worker tab inside an isolated Git worktree draft (0 mouse/focus theft). Returns task_id immediately (or polls up to wait_sec<=25). NEVER register this tool inside Gemini Web itself.',
+      'Dispatch a coding, unit-testing, or code-audit task to your subscribed Gemini Web account running silently in a background Chrome worker tab inside an isolated Git worktree draft (0 mouse/focus theft). Auto-queues FIFO when all 2 worker tabs are busy (0 dropped tasks). Returns task_id immediately (or polls up to wait_sec<=25). NEVER register this tool inside Gemini Web itself.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -217,7 +217,7 @@ export function startStdioMcpServer({
       return {
         protocolVersion: PROTOCOL_VERSION,
         capabilities: { tools: {} },
-        serverInfo: { name: 'gemini-win-dock', version: '1.2.0' },
+        serverInfo: { name: 'gemini-win-dock', version: '1.3.0' },
         instructions:
           'GeminiDock-Win (open-sourced by Dongshouya 动手鸭): offload self-contained unit testing, multi-file audits, and isolated worktree refactors to background Gemini Web without stealing keyboard/mouse focus.',
       };

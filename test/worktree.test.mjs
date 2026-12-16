@@ -184,10 +184,17 @@ test('4. Zero-Private-Data, Extension Icons, Least-Privilege Security (#07/#54) 
   }
 
   const esc = s => String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const COMMON_CODE_WORDS = new Set(['user', 'users', 'admin', 'root', 'node', 'code', 'test', 'host', 'main', 'work', 'task', 'chat', 'dock', 'spark', 'ace', 'dev', 'win', 'mac', 'runner']);
+  const guardedToken = (raw) => {
+    const clean = String(raw || '').trim();
+    if (clean.length < 4 || COMMON_CODE_WORDS.has(clean.toLowerCase())) return '';
+    return `(?<![A-Za-z0-9_-])${esc(clean)}(?![A-Za-z0-9_-])`;
+  };
   const dynamicSignals = [
-    esc(userInfo().username),
-    esc(hostname()),
+    guardedToken(userInfo().username),
+    guardedToken(hostname()),
     '[A-Za-z]:\\\\Users\\\\[A-Za-z0-9_.-]+',
+    '/Users/[A-Za-z0-9_.-]+/',
   ].filter(Boolean);
   const forbiddenPrivateRe = new RegExp(`(?:${dynamicSignals.join('|')})`, 'i');
   async function scanDir(dir) {

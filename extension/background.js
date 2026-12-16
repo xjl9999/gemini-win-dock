@@ -114,7 +114,7 @@ async function getSettings() {
 }
 
 function waitForTabComplete(tabId, expectedUrl = '', timeoutMs = 15_000) {
-  const nonceMatch = /[?&]_n=([^&#]+)/.exec(String(expectedUrl || ''));
+  const nonceMatch = /[?&](?:_n|_gwd_t)=([^&#]+)/.exec(String(expectedUrl || ''));
   const expectedNonce = nonceMatch ? nonceMatch[1] : '';
   const urlMatches = (u) => !expectedNonce || String(u || '').includes(expectedNonce);
 

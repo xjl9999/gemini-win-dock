@@ -1,0 +1,6 @@
+extension/dock-token.local
+test/
+state/
+.gemini-task/
+*.log
+*.tmp

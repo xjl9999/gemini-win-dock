@@ -1,6 +1,6 @@
 # GeminiDock-Win
 
-[![Release v1.2.0](https://img.shields.io/badge/release-v1.2.0-10b981)](https://github.com/xjl9999/gemini-win-dock/releases)
+[![Release v1.2.0](https://img.shields.io/badge/release-v1.3.0-10b981)](https://github.com/xjl9999/gemini-win-dock/releases)
 [![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20.0.0-22c55e)](https://nodejs.org/)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-0%20(pure%20Node)-38bdf8)](./package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f59e0b)](./LICENSE)
@@ -24,7 +24,7 @@ flowchart LR
   Draft -->|"单测跑绿后 gemini_promote (--no-ff)"| Main["你的主仓库 (冲突自动回滚保护)"]
 ```
 
-- **真后台、零抢鼠标键盘、零碰剪贴板**：在日常已登录好谷歌会员的 Chrome 后台维护 `<= 2` 个最小化静音打工标签页（跨 MV3 休眠持久防泄漏），走网页内部富文本事件塞字点发送，你在前台全屏写代码、复制粘贴、看视频完全无感。
+- **真后台、零抢鼠标键盘、零碰剪贴板**：在日常已登录好谷歌会员的 Chrome 后台维护 `<= 2` 个最小化静音打工标签页（跨 MV3 休眠持久防泄漏）并内置 **满 2 单自动排队叫号**（一口气甩 5~10 单自动排号依次接力、零报错退单、排队期随时可 `discard` 撤单），走网页内部富文本事件塞字点发送，你在前台全屏写代码、复制粘贴、看视频完全无感。
 - **独立 `Git Worktree` 草稿间 + 仓外上两层依赖桥接 + 冲突自动回滚**：每次派活自动在旁边拉出独立草稿分支，Node `.mjs`/TS 向上自动命中母仓依赖包，草稿目录内 `0` 软链；跑通测试后一键 `gemini_promote` 无损合并回主仓（若主分支有重叠改动冲突，自动执行 `git merge --abort` 保证主分支 100% 干净），改砸了 `gemini_discard` 秒删。
 - **默认直挂「任务模式 (Task) + 4 Carbon」并支持按单动态选模与调强度**：默认启用 Gemini 网页端最强的 **任务模式（Task）+ `4 Carbon`** 啃复杂代码活（若当前账号未订阅 Ultra，自动平滑降级为账号内最高可用模型如 `4 Neon` 或 `4 Hydrogen`，零报错）；同时支持反重力 / Claude Code 按单传入 `web_mode: "chat"`、`model: "hydrogen" | "neon" | "carbon"` 与 `thinking: "low" | "medium" | "high"` 灵活省流提速。
 - **零草稿秒审模式（`read_only: true`）**：如果只是让后台副手帮忙做**代码走查、Bug 根因排查、安全审计或架构方案评估**，传入 `read_only: true` 即可跳过 `Git Worktree` 创建（`0` 磁盘写入、`0` 清理负担），直接返回结构化 Markdown 诊断报告。
@@ -32,11 +32,13 @@ flowchart LR
 
 ## 三分钟极速上手（【免费挡】免配隧道开箱即用）
 
-### 第 1 步：克隆仓库并运行体检（0 第三方依赖，免跑 `npm install`，自动生成本机配对令牌）
+### 第 1 步：一行 `npx` 极速落地并运行体检（0 第三方依赖，自动固化至 `~/.gemini-win-dock/app` 防缓存清理）
 ```bash
-git clone https://github.com/xjl9999/gemini-win-dock.git
-cd gemini-win-dock
-node ./bin/gemini-win-dock.mjs doctor
+# 方式 A（推荐）：一行 npx 直连 GitHub 官方源（自动固化至 ~/.gemini-win-dock/app，清缓存不断联）
+npx -y github:xjl9999/gemini-win-dock doctor
+
+# 方式 B：传统克隆仓库（0 第三方依赖，免跑 npm install）
+git clone https://github.com/xjl9999/gemini-win-dock.git && cd gemini-win-dock && node ./bin/gemini-win-dock.mjs doctor
 ```
 
 ### 第 2 步：在日常已登录 Gemini 的 Chrome 加载插件
@@ -46,12 +48,12 @@ node ./bin/gemini-win-dock.mjs doctor
 ### 第 3 步：一行命令接入你的主力编程工具
 ```bash
 # 接入 Antigravity（反重力，自动解锁 enabledTools 与免弹窗授权）
-node ./bin/gemini-win-dock.mjs setup-agent --agent antigravity
+npx -y github:xjl9999/gemini-win-dock setup-agent --agent antigravity
 
 # 或接入 Claude Code / Cursor / Codex
-node ./bin/gemini-win-dock.mjs setup-agent --agent claude
-node ./bin/gemini-win-dock.mjs setup-agent --agent cursor
-node ./bin/gemini-win-dock.mjs setup-agent --agent codex
+npx -y github:xjl9999/gemini-win-dock setup-agent --agent claude
+npx -y github:xjl9999/gemini-win-dock setup-agent --agent cursor
+npx -y github:xjl9999/gemini-win-dock setup-agent --agent codex
 ```
 > **防死循环铁律**：本 MCP 服务只应挂在 Antigravity / Claude Code / Cursor / Codex 等宿主侧，**严禁**配置进 Gemini 网页自己的连接器里（代码内置 `clientInfo` 递归拦截锁）。
 
