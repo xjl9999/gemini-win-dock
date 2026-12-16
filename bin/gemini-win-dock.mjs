@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { realpathSync } from 'node:fs';
 import { copyFile, cp, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -364,7 +365,16 @@ async function runCli() {
   ].join('\n'));
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === SELF_BIN) {
+const isDirectEntry = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(resolve(process.argv[1])) === realpathSync(SELF_BIN);
+  } catch {
+    return resolve(process.argv[1]) === SELF_BIN;
+  }
+})();
+
+if (isDirectEntry) {
   runCli().catch((err) => {
     console.error('[GeminiDock-Win Error]', err instanceof Error ? err.message : String(err));
     process.exitCode = 1;
